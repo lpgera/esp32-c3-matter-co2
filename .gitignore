@@ -7,5 +7,3 @@ dependencies.lock
 
 # Per-device Matter credentials. These contain DAC PRIVATE KEYS — never commit.
 mfg/
-
-.idea

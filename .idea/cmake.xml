@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="CMakeSharedSettings">
+    <configurations>
+      <configuration PROFILE_NAME="esp32c3" ENABLED="true" CONFIG_NAME="Debug" TOOLCHAIN_NAME="esp-matter Docker" GENERATION_DIR="cmake-build-debug" GENERATION_OPTIONS="-DIDF_TARGET=esp32c3">
+        <ADDITIONAL_GENERATION_ENVIRONMENT>
+          <envs>
+            <env name="IDF_PATH" value="/opt/espressif/esp-idf" />
+            <env name="ESP_MATTER_PATH" value="/opt/espressif/esp-matter" />
+            <env name="IDF_TOOLS_PATH" value="/opt/espressif/tools" />
+            <env name="IDF_PYTHON_ENV_PATH" value="/opt/espressif/tools/python_env/idf5.5_py3.12_env" />
+            <env name="ESP_ROM_ELF_DIR" value="/opt/espressif/tools/tools/esp-rom-elfs/20241011/" />
+            <env name="_PW_ACTUAL_ENVIRONMENT_ROOT" value="/opt/espressif/esp-matter/connectedhomeip/connectedhomeip/.environment" />
+            <env name="PATH" value="/opt/espressif/esp-idf/components/espcoredump:/opt/espressif/esp-idf/components/partition_table:/opt/espressif/esp-idf/components/app_update:/opt/espressif/tools/tools/riscv32-esp-elf-gdb/17.1_20260402/riscv32-esp-elf-gdb/bin:/opt/espressif/tools/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/bin:/opt/espressif/tools/tools/openocd-esp32/v0.12.0-esp32-20260424/openocd-esp32/bin:/opt/espressif/tools/python_env/idf5.5_py3.12_env/bin:/opt/espressif/esp-idf/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/espressif/esp-matter/connectedhomeip/connectedhomeip/.environment/cipd/packages/pigweed/:/opt/espressif/esp-matter/connectedhomeip/connectedhomeip/out/host" />
+          </envs>
+        </ADDITIONAL_GENERATION_ENVIRONMENT>
+      </configuration>
+    </configurations>
+  </component>
+</project>
