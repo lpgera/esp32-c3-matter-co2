@@ -10,9 +10,9 @@
  * pairing code. See tools/mfg.sh.
  */
 
-#include <inttypes.h>
-#include <stdlib.h>
-#include <string.h>
+#include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 
 #include <sdkconfig.h>
 
@@ -116,7 +116,7 @@ static void status_led_init()
 static void status_led_set(const bool on)
 {
 #if CONFIG_STATUS_LED_ACTIVE_LOW
-    gpio_set_level((gpio_num_t)CONFIG_STATUS_LED_GPIO, on ? 0 : 1);
+    gpio_set_level(static_cast<gpio_num_t>(CONFIG_STATUS_LED_GPIO), on ? 0 : 1);
 #else
     gpio_set_level(static_cast<gpio_num_t>(CONFIG_STATUS_LED_GPIO), on ? 1 : 0);
 #endif
@@ -132,7 +132,7 @@ typedef enum {
     LED_CONNECTED,
 } led_state_t;
 
-static led_state_t current_led_state(void)
+static led_state_t current_led_state()
 {
     if (!s_commissioned) {
         return LED_UNCOMMISSIONED;
@@ -316,7 +316,7 @@ static void sensor_task(void *)
 
 #if CONFIG_ENABLE_CHIP_SHELL
 
-static void s8_console_usage(void)
+static void s8_console_usage()
 {
     printf("Usage: matter esp s8 <command>\n"
            "  status          sensor identity, current reading and ABC period\n"
@@ -326,7 +326,7 @@ static void s8_console_usage(void)
            S8_ABC_PERIOD_MAX_HOURS);
 }
 
-static esp_err_t s8_console_status(void)
+static esp_err_t s8_console_status()
 {
     uint16_t firmware = 0;
     if (s8_read_firmware_version(&firmware) == ESP_OK) {
@@ -367,7 +367,7 @@ static esp_err_t s8_console_status(void)
     return ESP_OK;
 }
 
-static esp_err_t s8_console_calibrate(void)
+static esp_err_t s8_console_calibrate()
 {
     /*
      * Report the pre-calibration reading first: after this the sensor defines that
@@ -426,7 +426,7 @@ static esp_err_t s8_console_abc(int argc, char **argv)
         return ESP_OK;
     }
 
-    char *end = NULL;
+    char *end = nullptr;
     const long requested = strtol(argv[1], &end, 10);
     if (end == argv[1] || *end != '\0' || requested < 0 || requested > S8_ABC_PERIOD_MAX_HOURS) {
         printf("invalid ABC period '%s'; expected 0..%d hours\n", argv[1],
@@ -434,7 +434,7 @@ static esp_err_t s8_console_abc(int argc, char **argv)
         return ESP_ERR_INVALID_ARG;
     }
 
-    const esp_err_t err = s8_set_abc_period((uint16_t)requested);
+    const esp_err_t err = s8_set_abc_period(static_cast<uint16_t>(requested));
     if (err != ESP_OK) {
         printf("could not set the ABC period: %s\n", esp_err_to_name(err));
         return err;
@@ -469,9 +469,9 @@ static esp_err_t s8_console_handler(int argc, char **argv)
     return ESP_OK;
 }
 
-static void s8_console_register(void)
+static void s8_console_register()
 {
-    static const esp_matter::console::command_t s8_command = {
+    static constexpr esp_matter::console::command_t s8_command = {
         .name = "s8",
         .description = "Senseair S8 sensor control. "
                        "Usage: matter esp s8 <status|calibrate|abc [hours]>",
