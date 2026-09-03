@@ -1,0 +1,13 @@
+CONFIG_IDF_TARGET="esp32c3"
+
+# The board is used over its native USB Serial/JTAG peripheral (this mirrors the
+# previous Arduino build's ARDUINO_USB_MODE=1 / ARDUINO_USB_CDC_ON_BOOT=1).
+# If your DevKit exposes a CP2102 bridge instead (port shows up as
+# /dev/cu.usbserial-* rather than /dev/cu.usbmodem*), comment these out to fall
+# back to the default UART0 console on GPIO 20/21.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# Matter + Wi-Fi on a C3 wants the full 160 MHz. The old PlatformIO build ran at
+# 80 MHz (board_build.f_cpu), which risks commissioning timeouts.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y

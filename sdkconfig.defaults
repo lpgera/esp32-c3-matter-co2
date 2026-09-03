@@ -1,0 +1,49 @@
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# BLE is used for commissioning only; NimBLE is the smaller stack.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# Disable BT connection reattempt
+CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT=n
+
+# Enable lwIP IPv6 autoconfig
+CONFIG_LWIP_IPV6_AUTOCONFIG=y
+
+# Custom partition table (see partitions.csv) — needed for the `fctry` partition.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0xC000
+
+# Enable lwIP route hooks
+CONFIG_LWIP_HOOK_IP6_ROUTE_DEFAULT=y
+CONFIG_LWIP_HOOK_ND6_GET_GW_DEFAULT=y
+
+# Increase LwIP IPv6 address number to 6 (MAX_FABRIC + 1):
+# unique local addresses for fabrics(MAX_FABRIC), a link local address(1)
+CONFIG_LWIP_IPV6_NUM_ADDRESSES=6
+
+# Enable HKDF in mbedtls
+CONFIG_MBEDTLS_HKDF_C=y
+
+# This device is a sensor, never an AP.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+CONFIG_ENABLE_WIFI_AP=n
+CONFIG_ENABLE_WIFI_STATION=y
+
+# Only the root node and one air quality sensor endpoint.
+CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT=2
+
+# Read commissioning data (discriminator, SPAKE2+ verifier) and attestation data
+# (CD, PAI, DAC, DAC private key) from the `fctry` partition instead of using the
+# library's hard-coded test values. This is what makes per-device credentials work.
+CONFIG_ENABLE_ESP32_FACTORY_DATA_PROVIDER=y
+CONFIG_ENABLE_ESP32_DEVICE_INSTANCE_INFO_PROVIDER=y
+# Without this the providers read the default "nvs" partition, find no commissioning
+# data, and Server::Init() fails with "ERROR setting up transport: 201" -- Matter
+# never starts. It must match the partition name in partitions.csv.
+CONFIG_CHIP_FACTORY_NAMESPACE_PARTITION_LABEL="fctry"
+
+# OTA requestor is off for now; the partition table above is already OTA-capable
+# so it can be turned on later without a layout change.
+CONFIG_ENABLE_OTA_REQUESTOR=n

@@ -1,0 +1,64 @@
+menu "Matter CO2 Sensor"
+
+    menu "Senseair S8 sensor"
+
+        config S8_UART_PORT_NUM
+            int "UART port number"
+            range 0 1
+            default 1
+            help
+                UART peripheral used to talk to the S8. UART0 is normally the
+                console, so UART1 is the sensible choice on an ESP32-C3.
+
+        config S8_UART_RX_GPIO
+            int "ESP RX GPIO (wired to the S8's TXD pin)"
+            default 1
+            help
+                GPIO on the ESP32-C3 that receives data from the sensor. This is
+                connected to the S8's TXD pin.
+
+        config S8_UART_TX_GPIO
+            int "ESP TX GPIO (wired to the S8's RXD pin)"
+            default 0
+            help
+                GPIO on the ESP32-C3 that sends data to the sensor. This is
+                connected to the S8's RXD pin.
+
+        config S8_UART_TIMEOUT_MS
+            int "Response timeout (ms)"
+            default 1000
+            help
+                How long to wait for a Modbus reply before giving up on a read.
+
+        config S8_POLL_INTERVAL_SECONDS
+            int "Polling interval (seconds)"
+            default 30
+            help
+                How often to read the sensor. The S8 refreshes its internal value
+                roughly every 4 seconds; Matter subscriptions handle reporting to
+                controllers, so there is little value in polling faster.
+
+                The ESP core temperature is logged on the same cycle, so the two
+                readings in the log always describe the same moment.
+
+    endmenu
+
+    menu "Board"
+
+        config STATUS_LED_GPIO
+            int "Status LED GPIO"
+            default 8
+            help
+                Onboard LED, used to indicate commissioning state. Set to -1 to
+                disable.
+
+        config STATUS_LED_ACTIVE_LOW
+            bool "Status LED is active low"
+            default y
+            help
+                On the ESP32-C3-DevKitM-1 the onboard LED lights when the GPIO is
+                driven low.
+
+    endmenu
+
+endmenu

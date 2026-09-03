@@ -1,16 +1,197 @@
 # Matter CO2 sensor
 
+A Matter Air Quality Sensor built from an ESP32-C3 and a Senseair S8 CO2 module.
+Built with ESP-IDF and [esp-matter](https://github.com/espressif/esp-matter), entirely
+inside Docker — nothing is installed on the host except Docker and `esptool`.
+
+The device appears on a Matter fabric as an **Air Quality Sensor** on endpoint 1, with:
+
+- `CarbonDioxideConcentrationMeasurement` — the CO2 reading in ppm
+- `AirQuality` — a Good/Fair/Moderate/Poor/VeryPoor/ExtremelyPoor band derived from it
+
+Each unit is flashed with its **own factory partition**, so every board has a unique
+Device Attestation Certificate, passcode, discriminator and pairing code.
+
 ## Components
 
-ESP32-C3
-
-Senseair S8 CO2 sensor
+- ESP32-C3 (DevKitM-1 or similar, 4 MB flash)
+- Senseair S8 CO2 sensor
 
 ## Wiring
 
 | Senseair S8 Pin | ESP32-C3 Pin | Notes |
 | :--- | :--- | :--- |
 | **G0** | **GND** | Common ground |
-| **G+** | **5V / VBUS** | Requires 4.5 - 5.25V. Do NOT use 3.3V to power the sensor. |
-| **TXD** | **RX (e.g., GPIO 4)** | Connects to an ESP32-C3 RX pin |
-| **RXD** | **TX (e.g., GPIO 5)** | Connects to an ESP32-C3 TX pin |
+| **G+** | **5V / VBUS** | Requires 4.5 – 5.25 V. Do NOT use 3.3V to power the sensor. |
+| **TXD** | **GPIO 1** (ESP RX) | Sensor's transmit line into the ESP |
+| **RXD** | **GPIO 0** (ESP TX) | ESP's transmit line into the sensor |
+
+The pins are configurable — `idf.py menuconfig` → *Matter CO2 Sensor* → *Senseair S8 sensor*.
+
+The ESP32-C3 die temperature is logged on every polling cycle alongside the CO2
+reading, so the two always describe the same moment. Note it is the chip temperature,
+not ambient — it runs well above room temperature because the CPU and Wi-Fi radio heat
+the package, which is why it is logged rather than published as a Matter temperature
+sensor.
+
+The onboard LED (GPIO 8) reports state:
+
+| LED | Meaning |
+| :--- | :--- |
+| **Blinking** (1 Hz) | Not commissioned — waiting to be added to a fabric |
+| **On** | Commissioned, joining the network |
+| **Off** | Commissioned and on the network — the normal resting state |
+
+Each transition is also logged, e.g. `Status LED: off (on network)`, so the state is
+visible over serial as well.
+
+The BOOT button (GPIO 9):
+
+- **short press** — logs a snapshot to the console: core temperature, CPU frequency,
+  S8 firmware version, sensor ID, meter status and the current CO2 reading
+- **hold 5 seconds** — factory reset. This clears the fabric and the stored Wi-Fi
+  credentials, but *not* the `fctry` partition, so the device keeps its DAC and
+  pairing code and can be re-commissioned with the same QR.
+
+## Prerequisites
+
+- [OrbStack](https://orbstack.dev) (the `espressif/esp-matter` image is published
+  natively for arm64, so there is no emulation penalty)
+- Optionally `esptool` on the host (`brew install esptool`), only for `--host` flashing
+
+OrbStack reaches the board one of two ways, and which one you need depends on the
+board. The scripts detect this and pass just the one device through with `--device`,
+so build, flash and monitor all run in the container.
+
+**USB-to-UART bridge boards** (CP2102, FT232R, ...) are forwarded automatically. They
+appear inside the Linux VM under their exact macOS names — `/dev/cu.usbserial-XXXX` is
+the same path on both sides — and stay usable from macOS at the same time.
+
+**Native USB Serial/JTAG boards** (this one: an ESP32-C3 exposing its built-in USB
+peripheral, `303a:1001`) must be attached explicitly:
+
+```bash
+orb usb list                 # find the bus id, e.g. 02100000
+orb usb attach 02100000      # appears in the VM as /dev/ttyACM0
+orb usb detach 02100000      # give it back to macOS
+```
+
+`attach` accepts either the bus id or `vid:pid`, but **`detach` only takes the bus
+id**. Two quirks worth knowing:
+
+- `orb usb list` can keep reporting `attached` after the board has re-enumerated and
+  left the VM. If flashing fails while it claims to be attached, detach and re-attach.
+- After a detach, macOS may not re-enumerate the board on its own. If no
+  `/dev/cu.usbmodem*` appears, unplug and replug it.
+
+Forwarding alone is not enough here. The forwarded character device does not carry the
+USB vendor/product ID, so esptool cannot tell it is talking to a USB-Serial/JTAG chip,
+falls back to the DTR/RTS reset sequence, and fails with:
+
+```
+Failed to get PID of a device on /dev/cu.usbmodemXXXX, using standard reset sequence
+A fatal error occurred: Failed to connect to ESP32-C3: No serial data received
+```
+
+The scripts detect this case and tell you to attach. While attached, the port is not
+available to macOS.
+
+> This is OrbStack-specific. Docker Desktop cannot pass USB serial through on macOS —
+> there, use the `--host` flag described under [Flash](#flash).
+
+## Build
+
+```bash
+./tools/idf.sh idf.py set-target esp32c3   # once
+./tools/idf.sh idf.py build
+```
+
+`tools/idf.sh` runs any command inside the toolchain container. `./tools/idf.sh bash`
+gives you a shell with the ESP-IDF and esp-matter environments already sourced, and
+`./tools/idf.sh idf.py menuconfig` works as usual. If a board is plugged in its port is
+attached automatically, so `./tools/idf.sh idf.py flash monitor` works directly.
+
+The first `docker pull` fetches ~5.7 GB, and a cold Matter build takes a while.
+Incremental rebuilds are fast (ccache persists in a named volume).
+
+## Generate per-device credentials
+
+This is the step the earlier Arduino-based build could not do: the Arduino Matter
+wrapper bakes a single hard-coded test passcode into every binary, so two boards
+flashed from the same source share a pairing code and cannot both be commissioned.
+
+```bash
+./tools/mfg.sh generate 5     # five distinct device identities
+./tools/mfg.sh list           # show their pairing codes
+```
+
+Each device gets its own directory under `mfg/` containing:
+
+- `<uuid>-partition.bin` — factory NVS image: discriminator, SPAKE2+ verifier,
+  Certification Declaration, PAI, and a **unique DAC + private key**
+- `<uuid>-onb_codes.csv` — QR payload, manual pairing code, passcode, discriminator
+- `<uuid>-qrcode.png` — scannable during commissioning
+
+> `mfg/` contains DAC **private keys** and is gitignored. Keep it that way.
+
+## Flash
+
+```bash
+./tools/flash.sh                                   # application
+./tools/mfg.sh flash <uuid>                        # that unit's factory partition
+./tools/monitor.sh                                 # serial log (quit: Ctrl-C)
+```
+
+All three auto-detect the serial port and accept an explicit one as the first argument.
+The application image is shared across units; only the factory partition differs.
+
+`monitor.sh` runs ESP-IDF's own monitor, so panic backtraces are decoded against the
+ELF — worth having on a C3, where a Matter app runs close to the RAM limit. It runs
+without a docker TTY so that Ctrl-C stays a signal and exits; with `-t` the terminal
+is in raw mode and Ctrl-C is passed through to the ESP32 instead, leaving
+idf_monitor's own Ctrl-] as the only way out.
+
+Monitoring works over a plain forwarded port; only flashing needs `orb usb attach`.
+Note that `orb usb list` can report a device as `attached` after it has re-enumerated
+and left the VM — if flashing suddenly fails, detach and re-attach.
+
+If a device is not auto-forwarded into the VM, the scripts say so and point at
+`orb usb attach`. Failing that, `./tools/flash.sh --host` and
+`./tools/mfg.sh flash <uuid> --host` use the host's own `esptool` instead — note that
+this needs the board detached from Linux, so macOS can see it again.
+
+To confirm a unit picked up its own identity, check the discriminator it advertises
+against `./tools/mfg.sh list`:
+
+```
+chip[DIS]: Advertise commission parameter vendorID=65522 productID=32769 discriminator=3375
+```
+
+## Commissioning
+
+Use the manual pairing code or QR image from `./tools/mfg.sh list`.
+
+The credentials are signed by the **CHIP test PAI**, which chains to the well-known
+Matter test PAA (vendor ID `0xFFF2`, product ID `0x8001`). That is the right choice for a
+DIY build, but it is worth being clear about what it does and does not get you:
+
+- **Home Assistant** — works. Its Matter server accepts development certificates.
+- **Apple Home / Google Home** — these apply stricter attestation checks against the
+  Distributed Compliance Ledger, and may warn about an uncertified accessory or refuse
+  to pair. A production device needs a real vendor ID from the CSA and a DAC issued
+  against it.
+
+Commission with Home Assistant first: it separates firmware problems from attestation
+rejections. Switching to production certificates later means changing the arguments at
+the top of `tools/mfg.sh` — the pipeline itself does not change.
+
+## Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `main/app_main.cpp` | Matter node, air quality endpoint, sensor polling task |
+| `main/s8_uart.c` | Senseair S8 driver (Modbus RTU over UART) |
+| `main/Kconfig.projbuild` | S8 pins, poll interval, status LED |
+| `partitions.csv` | 4 MB layout including the `fctry` partition at `0x3E0000` |
+| `tools/_docker.sh` | Image pin (`espressif/esp-matter:release-v1.6`), container + device plumbing |
+| `tools/` | Build wrapper, flashing, monitoring, credential generation |
