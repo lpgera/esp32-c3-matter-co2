@@ -2,8 +2,8 @@
  * Senseair S8 CO2 sensor driver (Modbus RTU over UART).
  *
  * The S8 speaks plain Modbus RTU at 9600 8N1 and answers on any slave address
- * (0xFE is used by convention). All values of interest live in input registers,
- * read with function code 0x04.
+ * (0xFE is used by convention). Measurements live in input registers (0x04);
+ * calibration and the ABC period are holding registers (0x03 / 0x06).
  */
 #pragma once
 
@@ -35,36 +35,24 @@ extern "C" {
      S8_MASK_METER_SELF_DIAG_ERROR | S8_MASK_METER_OUT_OF_RANGE |            \
      S8_MASK_METER_MEMORY_ERROR)
 
-/**
- * Bring up the UART used to talk to the sensor.
- *
- * Pins and UART number come from Kconfig (see main/Kconfig.projbuild).
- * Safe to call once at startup.
- */
+/** Pins and UART number come from Kconfig (see main/Kconfig.projbuild). */
 esp_err_t s8_init(void);
 
 /**
- * Read the current CO2 concentration in ppm (input register IR4).
- *
  * Returns ESP_ERR_INVALID_STATE if the sensor reports an error in MeterStatus,
  * in which case *ppm is left untouched and the caller should publish null
  * rather than a stale or bogus number.
  */
 esp_err_t s8_read_co2(uint16_t *ppm);
 
-/** Read MeterStatus (IR1). */
 esp_err_t s8_read_meter_status(uint16_t *status);
 
-/** Read the firmware version (IR29), encoded as main.sub in the two bytes. */
+/** Encoded as main.sub in the two bytes. */
 esp_err_t s8_read_firmware_version(uint16_t *version);
 
-/** Read the 32-bit sensor ID (IR30 high, IR31 low). */
 esp_err_t s8_read_sensor_id(uint32_t *sensor_id);
 
-/** Read the 32-bit sensor type ID (IR26 high, IR27 low). */
-esp_err_t s8_read_sensor_type_id(uint32_t *type_id);
-
-/** Log firmware version, sensor ID and type ID — useful as a startup sanity check. */
+/** Useful as a startup sanity check. */
 void s8_log_device_info(void);
 
 /* ABC (Automatic Baseline Calibration) period, in hours. */
@@ -81,8 +69,8 @@ void s8_log_device_info(void);
  * calibrated sensor reads slightly low against outdoor reference.
  *
  * Blocks for up to ~15 s waiting for the sensor to confirm, since the calibration is
- * applied on its next measurement cycle. Returns ESP_ERR_TIMEOUT if the sensor never
- * sets the acknowledgement bit, meaning the calibration did NOT take effect.
+ * applied on its next measurement cycle. ESP_ERR_TIMEOUT means the acknowledgement
+ * bit was not seen in time -- the calibration is unconfirmed, not necessarily undone.
  */
 esp_err_t s8_calibrate_background(void);
 

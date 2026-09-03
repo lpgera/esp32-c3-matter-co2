@@ -65,29 +65,15 @@ static const char *TAG = "s8";
 static bool s_initialised = false;
 
 /*
- * The sensor is read from more than one task: the polling task, and the button task
- * when it logs a snapshot. A Modbus transaction is a request followed by a matching
- * reply, so two tasks interleaving on the same UART would desynchronise the framing
- * and produce CRC errors or, worse, a reply attributed to the wrong request.
- *
- * Recursive because the public calls nest: s8_read_co2() checks the meter status
- * first, and s8_log_device_info() wants the whole block to be atomic.
+ * The sensor is driven from the polling task and from the console. Held only around
+ * the UART exchange in s8_transact(), which is the one place framing can be corrupted
+ * by interleaving; everything above it composes transactions that are individually
+ * atomic. Multi-transaction sequences are deliberately not locked as a unit -- the two
+ * reads behind s8_read_co2() are milliseconds apart on a sensor that updates every 4 s,
+ * and the calibration acknowledgement is sticky state in the sensor rather than a wire
+ * handshake, so a poll landing between its steps changes nothing.
  */
 static SemaphoreHandle_t s_lock = NULL;
-
-#define S8_LOCK()                                                                    \
-    do {                                                                             \
-        if (s_lock) {                                                                \
-            xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);                          \
-        }                                                                            \
-    } while (0)
-
-#define S8_UNLOCK()                                                                  \
-    do {                                                                             \
-        if (s_lock) {                                                                \
-            xSemaphoreGiveRecursive(s_lock);                                         \
-        }                                                                            \
-    } while (0)
 
 /* CRC-16/MODBUS: poly 0xA001 (reflected 0x8005), init 0xFFFF. */
 static uint16_t modbus_crc16(const uint8_t *data, size_t len)
@@ -112,7 +98,7 @@ esp_err_t s8_init(void)
         return ESP_OK;
     }
 
-    s_lock = xSemaphoreCreateRecursiveMutex();
+    s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) {
         ESP_LOGE(TAG, "could not create sensor lock");
         return ESP_ERR_NO_MEM;
@@ -155,14 +141,50 @@ esp_err_t s8_init(void)
     return ESP_OK;
 }
 
-/* Issue one register-read request (function 0x03 or 0x04) and return the values. */
-static esp_err_t s8_read_registers(uint8_t function, uint16_t start_reg, uint8_t count,
-                                   uint16_t *out)
+/*
+ * One request/reply exchange, and the only place the UART is touched.
+ *
+ * The caller fills the first six bytes of `request`; the CRC is appended here, so on
+ * return `request` holds the frame that went out -- which is what lets the write path
+ * compare it against the sensor's echo.
+ */
+static esp_err_t s8_transact(uint8_t request[S8_REQUEST_LEN], uint8_t *response,
+                             size_t response_len)
 {
     if (!s_initialised) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (count == 0 || (size_t)(5 + 2 * count) > S8_MAX_RESPONSE_LEN) {
+
+    const uint16_t crc = modbus_crc16(request, 6);
+    request[6] = (uint8_t)(crc & 0xFF); /* CRC is little-endian on the wire */
+    request[7] = (uint8_t)(crc >> 8);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* Drop anything stale so a previous timeout cannot desynchronise us. */
+    uart_flush_input(S8_UART_NUM);
+    const int written = uart_write_bytes(S8_UART_NUM, request, S8_REQUEST_LEN);
+    const int read = (written == S8_REQUEST_LEN)
+                         ? uart_read_bytes(S8_UART_NUM, response, response_len,
+                                           pdMS_TO_TICKS(S8_TIMEOUT_MS))
+                         : -1;
+    xSemaphoreGive(s_lock);
+
+    if (written != S8_REQUEST_LEN) {
+        ESP_LOGE(TAG, "short write to sensor (%d bytes)", written);
+        return ESP_FAIL;
+    }
+    if (read != (int)response_len) {
+        ESP_LOGW(TAG, "timeout: expected %u bytes, got %d", (unsigned)response_len, read);
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t s8_read_registers(uint8_t function, uint16_t start_reg, uint8_t count,
+                                   uint16_t *out)
+{
+    const size_t expected = 5 + 2 * (size_t)count;
+    if (count == 0 || expected > S8_MAX_RESPONSE_LEN) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -174,30 +196,11 @@ static esp_err_t s8_read_registers(uint8_t function, uint16_t start_reg, uint8_t
         0x00,
         count,
     };
-    const uint16_t req_crc = modbus_crc16(request, 6);
-    request[6] = (uint8_t)(req_crc & 0xFF); /* CRC is little-endian on the wire */
-    request[7] = (uint8_t)(req_crc >> 8);
-
-    /* Drop anything stale so a previous timeout cannot desynchronise us. */
-    uart_flush_input(S8_UART_NUM);
-
-    const int written = uart_write_bytes(S8_UART_NUM, request, sizeof(request));
-    if (written != (int)sizeof(request)) {
-        ESP_LOGE(TAG, "short write to sensor (%d bytes)", written);
-        return ESP_FAIL;
-    }
-
-    const size_t expected = 5 + 2 * (size_t)count;
     uint8_t response[S8_MAX_RESPONSE_LEN] = {0};
-    const int read = uart_read_bytes(S8_UART_NUM, response, expected,
-                                     pdMS_TO_TICKS(S8_TIMEOUT_MS));
-    if (read < 0) {
-        ESP_LOGE(TAG, "uart_read_bytes failed");
-        return ESP_FAIL;
-    }
-    if ((size_t)read != expected) {
-        ESP_LOGW(TAG, "timeout: expected %u bytes, got %d", (unsigned)expected, read);
-        return ESP_ERR_TIMEOUT;
+
+    const esp_err_t err = s8_transact(request, response, expected);
+    if (err != ESP_OK) {
+        return err;
     }
 
     if (response[0] != MODBUS_ANY_ADDRESS || response[1] != function ||
@@ -221,18 +224,9 @@ static esp_err_t s8_read_registers(uint8_t function, uint16_t start_reg, uint8_t
     return ESP_OK;
 }
 
-/*
- * Issue a "write single register" request (function 0x06).
- *
- * The S8 acknowledges by echoing the request back verbatim, so the check is a
- * straight comparison rather than a parse.
- */
+/* The S8 acknowledges a write by echoing the request back verbatim. */
 static esp_err_t s8_write_single_register(uint16_t reg, uint16_t value)
 {
-    if (!s_initialised) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
     uint8_t request[S8_REQUEST_LEN] = {
         MODBUS_ANY_ADDRESS,
         MODBUS_FUNC_WRITE_SINGLE_REGISTER,
@@ -241,26 +235,13 @@ static esp_err_t s8_write_single_register(uint16_t reg, uint16_t value)
         (uint8_t)(value >> 8),
         (uint8_t)(value & 0xFF),
     };
-    const uint16_t crc = modbus_crc16(request, 6);
-    request[6] = (uint8_t)(crc & 0xFF);
-    request[7] = (uint8_t)(crc >> 8);
-
-    uart_flush_input(S8_UART_NUM);
-
-    const int written = uart_write_bytes(S8_UART_NUM, request, sizeof(request));
-    if (written != (int)sizeof(request)) {
-        ESP_LOGE(TAG, "short write to sensor (%d bytes)", written);
-        return ESP_FAIL;
-    }
-
     uint8_t response[S8_REQUEST_LEN] = {0};
-    const int read = uart_read_bytes(S8_UART_NUM, response, sizeof(response),
-                                     pdMS_TO_TICKS(S8_TIMEOUT_MS));
-    if (read != (int)sizeof(response)) {
-        ESP_LOGW(TAG, "write to register 0x%04x: expected an echo, got %d bytes", reg, read);
-        return ESP_ERR_TIMEOUT;
+
+    const esp_err_t err = s8_transact(request, response, sizeof(response));
+    if (err != ESP_OK) {
+        return err;
     }
-    if (memcmp(request, response, sizeof(request)) != 0) {
+    if (memcmp(request, response, S8_REQUEST_LEN) != 0) {
         ESP_LOGW(TAG, "write to register 0x%04x was not echoed back", reg);
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -269,74 +250,50 @@ static esp_err_t s8_write_single_register(uint16_t reg, uint16_t value)
 
 esp_err_t s8_read_meter_status(uint16_t *status)
 {
-    S8_LOCK();
-    const esp_err_t err = s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_METER_STATUS, 1, status);
-    S8_UNLOCK();
-    return err;
+    return s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_METER_STATUS, 1, status);
 }
 
 esp_err_t s8_read_co2(uint16_t *ppm)
 {
-    S8_LOCK();
-
     uint16_t status = 0;
     esp_err_t err = s8_read_meter_status(&status);
-    if (err == ESP_OK) {
-        if (status & S8_MASK_METER_ANY_ERROR) {
-            ESP_LOGW(TAG, "sensor reports MeterStatus 0x%04x, discarding reading", status);
-            err = ESP_ERR_INVALID_STATE;
-        } else {
-            uint16_t value = 0;
-            err = s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_CO2, 1, &value);
-            if (err == ESP_OK) {
-                *ppm = value;
-            }
-        }
+    if (err != ESP_OK) {
+        return err;
     }
-
-    S8_UNLOCK();
-    return err;
+    if (status & S8_MASK_METER_ANY_ERROR) {
+        ESP_LOGW(TAG, "sensor reports MeterStatus 0x%04x, discarding reading", status);
+        return ESP_ERR_INVALID_STATE;
+    }
+    return s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_CO2, 1, ppm);
 }
 
 esp_err_t s8_read_firmware_version(uint16_t *version)
 {
-    S8_LOCK();
-    const esp_err_t err = s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_FIRMWARE_VER, 1, version);
-    S8_UNLOCK();
-    return err;
+    return s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_FIRMWARE_VER, 1, version);
 }
 
 esp_err_t s8_read_sensor_id(uint32_t *sensor_id)
 {
     uint16_t regs[2] = {0};
-    S8_LOCK();
     const esp_err_t err = s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_SENSOR_ID_HIGH, 2, regs);
-    S8_UNLOCK();
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        *sensor_id = ((uint32_t)regs[0] << 16) | regs[1];
     }
-    *sensor_id = ((uint32_t)regs[0] << 16) | regs[1];
-    return ESP_OK;
+    return err;
 }
 
-esp_err_t s8_read_sensor_type_id(uint32_t *type_id)
+static esp_err_t s8_read_sensor_type_id(uint32_t *type_id)
 {
     uint16_t regs[2] = {0};
-    S8_LOCK();
     const esp_err_t err = s8_read_registers(MODBUS_FUNC_READ_INPUT_REGISTERS, MODBUS_IR_TYPE_ID_HIGH, 2, regs);
-    S8_UNLOCK();
-    if (err != ESP_OK) {
-        return err;
+    if (err == ESP_OK) {
+        *type_id = ((uint32_t)regs[0] << 16) | regs[1];
     }
-    *type_id = ((uint32_t)regs[0] << 16) | regs[1];
-    return ESP_OK;
+    return err;
 }
 
 void s8_log_device_info(void)
 {
-    /* Held across the whole block so the reported values describe one moment. */
-    S8_LOCK();
-
     uint16_t firmware = 0;
     if (s8_read_firmware_version(&firmware) == ESP_OK) {
         ESP_LOGI(TAG, "firmware version: %u.%u", firmware >> 8, firmware & 0xFF);
@@ -359,19 +316,10 @@ void s8_log_device_info(void)
         ESP_LOGI(TAG, "meter status: 0x%04x%s", status,
                  (status & S8_MASK_METER_ANY_ERROR) ? " (ERROR FLAGS SET)" : " (ok)");
     }
-
-    S8_UNLOCK();
 }
 
 esp_err_t s8_calibrate_background(void)
 {
-    /*
-     * The lock is held across the whole handshake -- clear flags, send command, wait
-     * for the acknowledgement. A CO2 poll landing in the middle would consume the
-     * reply to one of these writes and desynchronise the exchange.
-     */
-    S8_LOCK();
-
     esp_err_t err = s8_write_single_register(MODBUS_HR_ACK, 0x0000);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "could not clear acknowledgement flags");
@@ -389,29 +337,23 @@ esp_err_t s8_calibrate_background(void)
             vTaskDelay(pdMS_TO_TICKS(S8_CALIBRATION_POLL_MS));
 
             uint16_t ack = 0;
-            if (s8_read_registers(MODBUS_FUNC_READ_HOLDING_REGISTERS, MODBUS_HR_ACK, 1, &ack) ==
-                    ESP_OK &&
+            if (s8_read_registers(MODBUS_FUNC_READ_HOLDING_REGISTERS, MODBUS_HR_ACK, 1, &ack) == ESP_OK &&
                 (ack & S8_ACK_BACKGROUND_CALIBRATION)) {
                 err = ESP_OK;
                 break;
             }
         }
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "sensor never acknowledged the calibration; it did NOT take effect");
+            ESP_LOGE(TAG, "no acknowledgement in time; calibration unconfirmed");
         }
     }
 
-    S8_UNLOCK();
     return err;
 }
 
 esp_err_t s8_get_abc_period(uint16_t *hours)
 {
-    S8_LOCK();
-    const esp_err_t err =
-        s8_read_registers(MODBUS_FUNC_READ_HOLDING_REGISTERS, MODBUS_HR_ABC_PERIOD, 1, hours);
-    S8_UNLOCK();
-    return err;
+    return s8_read_registers(MODBUS_FUNC_READ_HOLDING_REGISTERS, MODBUS_HR_ABC_PERIOD, 1, hours);
 }
 
 esp_err_t s8_set_abc_period(uint16_t hours)
@@ -420,8 +362,5 @@ esp_err_t s8_set_abc_period(uint16_t hours)
         return ESP_ERR_INVALID_ARG;
     }
 
-    S8_LOCK();
-    const esp_err_t err = s8_write_single_register(MODBUS_HR_ABC_PERIOD, hours);
-    S8_UNLOCK();
-    return err;
+    return s8_write_single_register(MODBUS_HR_ABC_PERIOD, hours);
 }

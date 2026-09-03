@@ -5,8 +5,6 @@
 IMAGE="espressif/esp-matter:release-v1.6"
 CCACHE_VOLUME="matter-co2-ccache"
 
-# Run a command in the toolchain container.
-#
 # The image's entrypoint sources both export.sh scripts but leaves the shell in
 # $ESP_MATTER_PATH, so it discards the working directory — hence the explicit cd.
 #
@@ -49,8 +47,6 @@ run_in_container() {
         bash -c 'cd /project && exec "$@"' -- "$@"
 }
 
-# Interactive serial monitor.
-#
 # Deliberately does NOT allocate a docker TTY. With -t the local terminal is put in
 # raw mode, so Ctrl+C never becomes a signal: it is sent to the container as a byte,
 # and idf_monitor forwards it to the ESP32 rather than exiting (its own exit key is

@@ -22,7 +22,6 @@
 #include <data_model_provider/esp_matter_data_model_provider.h>
 #include <driver/gpio.h>
 #include <driver/temperature_sensor.h>
-#include <esp_private/esp_clk.h>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_matter.h>
@@ -49,7 +48,6 @@ using namespace chip::app::Clusters;
 static constexpr float kCo2MinPpm = 0.0f;
 static constexpr float kCo2MaxPpm = 10000.0f;
 
-/* Endpoint 1 holds the air quality sensor; endpoint 0 is always the root node. */
 static uint16_t s_air_quality_endpoint_id = 0;
 
 /*
@@ -128,12 +126,6 @@ static void status_led_init(void) {}
 static void status_led_set(bool) {}
 #endif
 
-/*
- * Status LED:
- *   blinking  - not commissioned yet
- *   on        - commissioned, joining the network
- *   off       - commissioned and on the network (the normal resting state)
- */
 typedef enum {
     LED_UNCOMMISSIONED,
     LED_CONNECTING,
@@ -194,33 +186,8 @@ static void status_led_task(void *)
     }
 }
 
-/*
- * BOOT button on GPIO 9, mirroring the previous Arduino build: a short press logs a
- * sensor snapshot to the console, holding for 5 seconds factory resets the device.
- */
 #define BOOT_BUTTON_GPIO      9
 #define FACTORY_RESET_HOLD_MS 5000
-#define BUTTON_DEBOUNCE_MS    50
-
-/*
- * What the old build printed from onLightChange() on a short press. The factory
- * partition is untouched by a factory reset, so this stays useful for identifying a
- * unit on the bench.
- */
-static void log_sensor_snapshot(void)
-{
-    log_core_temperature();
-    ESP_LOGI(TAG, "Core frequency: %d MHz", esp_clk_cpu_freq() / 1000000);
-
-    s8_log_device_info();
-
-    uint16_t ppm = 0;
-    if (s8_read_co2(&ppm) == ESP_OK) {
-        ESP_LOGI(TAG, "CO2: %u ppm", ppm);
-    } else {
-        ESP_LOGW(TAG, "CO2: read failed");
-    }
-}
 
 static void button_task(void *)
 {
@@ -237,28 +204,19 @@ static void button_task(void *)
     bool reset_fired = false;
 
     while (true) {
-        const bool pressed = gpio_get_level(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO)) == 0;
-        const int64_t now = esp_timer_get_time();
-
-        if (pressed) {
-            if (pressed_at < 0) {
-                pressed_at = now;
-                reset_fired = false;
-            } else if (!reset_fired && (now - pressed_at) / 1000 >= FACTORY_RESET_HOLD_MS) {
-                ESP_LOGW(TAG, "Button held for %d ms — factory resetting", FACTORY_RESET_HOLD_MS);
-                /* Latch so releasing the button afterwards is not read as a short press. */
-                reset_fired = true;
-                esp_matter::factory_reset();
-            }
-        } else if (pressed_at >= 0) {
-            const int64_t held_ms = (now - pressed_at) / 1000;
-            if (!reset_fired && held_ms >= BUTTON_DEBOUNCE_MS) {
-                ESP_LOGI(TAG, "Button released after %lld ms — logging a reading", held_ms);
-                log_sensor_snapshot();
-            }
+        if (gpio_get_level(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO)) != 0) {
             pressed_at = -1;
+        } else if (pressed_at < 0) {
+            pressed_at = esp_timer_get_time();
+            reset_fired = false;
+        } else if (!reset_fired &&
+                   (esp_timer_get_time() - pressed_at) / 1000 >= FACTORY_RESET_HOLD_MS) {
+            ESP_LOGW(TAG, "Button held for %d ms — factory resetting", FACTORY_RESET_HOLD_MS);
+            /* factory_reset() reboots asynchronously; latch so it is not called twice. */
+            reset_fired = true;
+            esp_matter::factory_reset();
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -617,7 +575,7 @@ extern "C" void app_main()
     status_led_init();
     status_led_set(false);
 
-    /* Logged periodically and on a short press; not fatal if it fails. */
+    /* Not fatal: reads simply report failure if the sensor is unavailable. */
     s_temp_sensor_lock = xSemaphoreCreateMutex();
     temperature_sensor_config_t temp_cfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
     if (temperature_sensor_install(&temp_cfg, &s_temp_sensor) != ESP_OK ||
@@ -628,7 +586,6 @@ extern "C" void app_main()
 
     ESP_ERROR_CHECK(s8_init());
 
-    /* Root node on endpoint 0. */
     node::config_t node_config;
     node_t *node = node::create(&node_config, app_attribute_update_cb, app_identification_cb);
     if (node == nullptr) {
@@ -636,7 +593,6 @@ extern "C" void app_main()
         abort();
     }
 
-    /* Air quality sensor on endpoint 1. Brings in the mandatory AirQuality cluster. */
     air_quality_sensor::config_t aq_config;
     aq_config.air_quality.air_quality = chip::to_underlying(AirQuality::AirQualityEnum::kUnknown);
     endpoint_t *aq_endpoint = air_quality_sensor::create(node, &aq_config, ENDPOINT_FLAG_NONE, nullptr);
@@ -665,7 +621,6 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(cluster::air_quality::feature::very_poor::add(aq_cluster));
     ESP_ERROR_CHECK(cluster::air_quality::feature::extremely_poor::add(aq_cluster));
 
-    /* CO2 concentration, in ppm, on the same endpoint. */
     carbon_dioxide_concentration_measurement::config_t co2_config;
     co2_config.measurement_medium =
         chip::to_underlying(CarbonDioxideConcentrationMeasurement::MeasurementMediumEnum::kAir);
