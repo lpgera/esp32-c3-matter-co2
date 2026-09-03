@@ -11,6 +11,10 @@
  */
 
 #include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <sdkconfig.h>
 
 #include <app/clusters/air-quality-server/AirQualityCluster.h>
 #include <app/server/CommissioningWindowManager.h>
@@ -22,6 +26,9 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_matter.h>
+#if CONFIG_ENABLE_CHIP_SHELL
+#include <esp_matter_console.h>
+#endif
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -344,6 +351,180 @@ static void sensor_task(void *)
     }
 }
 
+
+/* ---------------------------------------------------------------------------
+ * Console commands
+ * ------------------------------------------------------------------------ */
+
+#if CONFIG_ENABLE_CHIP_SHELL
+
+static void s8_console_usage(void)
+{
+    printf("Usage: matter esp s8 <command>\n"
+           "  status          sensor identity, current reading and ABC period\n"
+           "  calibrate       run a manual background calibration\n"
+           "  abc             show the ABC period\n"
+           "  abc <hours>     set the ABC period; 0 disables ABC (max %d)\n",
+           S8_ABC_PERIOD_MAX_HOURS);
+}
+
+static esp_err_t s8_console_status(void)
+{
+    uint16_t firmware = 0;
+    if (s8_read_firmware_version(&firmware) == ESP_OK) {
+        printf("firmware      : %u.%u\n", firmware >> 8, firmware & 0xFF);
+    }
+
+    uint32_t sensor_id = 0;
+    if (s8_read_sensor_id(&sensor_id) == ESP_OK) {
+        printf("sensor id     : 0x%08" PRIx32 "\n", sensor_id);
+    }
+
+    uint16_t status = 0;
+    if (s8_read_meter_status(&status) == ESP_OK) {
+        printf("meter status  : 0x%04x%s\n", status,
+               (status & S8_MASK_METER_ANY_ERROR) ? " (ERROR FLAGS SET)" : " (ok)");
+    }
+
+    uint16_t ppm = 0;
+    if (s8_read_co2(&ppm) == ESP_OK) {
+        printf("co2           : %u ppm\n", ppm);
+    } else {
+        printf("co2           : read failed\n");
+    }
+
+    uint16_t abc_hours = 0;
+    if (s8_get_abc_period(&abc_hours) == ESP_OK) {
+        if (abc_hours == S8_ABC_DISABLED) {
+            printf("abc period    : disabled\n");
+        } else {
+            printf("abc period    : %u hours\n", abc_hours);
+        }
+    }
+
+    float celsius = 0.0f;
+    if (read_core_temperature(&celsius)) {
+        printf("core temp     : %.1f C\n", celsius);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t s8_console_calibrate(void)
+{
+    /*
+     * Report the pre-calibration reading first: after this the sensor defines that
+     * value as 400 ppm, so it is the only record of how far it was moved.
+     */
+    uint16_t before = 0;
+    if (s8_read_co2(&before) == ESP_OK) {
+        printf("reading before calibration: %u ppm\n", before);
+    } else {
+        printf("warning: could not read CO2 before calibrating\n");
+    }
+
+    printf("calibrating (the sensor must be in settled fresh air)...\n");
+    const esp_err_t err = s8_calibrate_background();
+    if (err != ESP_OK) {
+        printf("calibration NOT CONFIRMED: %s\n", esp_err_to_name(err));
+        if (err == ESP_ERR_TIMEOUT) {
+            /*
+             * A timeout only means the acknowledgement bit was not seen in time. The
+             * sensor may still have calibrated, so do not claim the old calibration
+             * survived -- saying so could prompt a second, compounding calibration.
+             */
+            printf("the sensor did not acknowledge in time; it may still have\n"
+                   "calibrated. Check 'matter esp s8 status' before retrying, and\n"
+                   "compare the reading against what it was before.\n");
+        } else {
+            printf("the command did not reach the sensor; calibration did not run\n");
+        }
+        return err;
+    }
+
+    printf("calibration acknowledged by the sensor\n");
+    uint16_t after = 0;
+    if (s8_read_co2(&after) == ESP_OK) {
+        printf("reading after calibration : %u ppm\n", after);
+    }
+    printf("note: background calibration targets exactly 400 ppm, while outdoor air is\n"
+           "      now above 420 ppm, so expect to read slightly low against outdoors\n");
+    return ESP_OK;
+}
+
+static esp_err_t s8_console_abc(int argc, char **argv)
+{
+    if (argc < 2) {
+        uint16_t hours = 0;
+        const esp_err_t err = s8_get_abc_period(&hours);
+        if (err != ESP_OK) {
+            printf("could not read the ABC period: %s\n", esp_err_to_name(err));
+            return err;
+        }
+        if (hours == S8_ABC_DISABLED) {
+            printf("abc period: disabled\n");
+        } else {
+            printf("abc period: %u hours\n", hours);
+        }
+        return ESP_OK;
+    }
+
+    char *end = NULL;
+    const long requested = strtol(argv[1], &end, 10);
+    if (end == argv[1] || *end != '\0' || requested < 0 || requested > S8_ABC_PERIOD_MAX_HOURS) {
+        printf("invalid ABC period '%s'; expected 0..%d hours\n", argv[1],
+               S8_ABC_PERIOD_MAX_HOURS);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const esp_err_t err = s8_set_abc_period((uint16_t)requested);
+    if (err != ESP_OK) {
+        printf("could not set the ABC period: %s\n", esp_err_to_name(err));
+        return err;
+    }
+
+    if (requested == S8_ABC_DISABLED) {
+        printf("ABC disabled -- the sensor will no longer self-correct, so calibrate it\n"
+               "manually from time to time\n");
+    } else {
+        printf("ABC period set to %ld hours\n", requested);
+    }
+    printf("(stored in the sensor's own memory; it survives a power cycle)\n");
+    return ESP_OK;
+}
+
+static esp_err_t s8_console_handler(int argc, char **argv)
+{
+    if (argc < 1) {
+        s8_console_usage();
+        return ESP_OK;
+    }
+    if (strcmp(argv[0], "status") == 0) {
+        return s8_console_status();
+    }
+    if (strcmp(argv[0], "calibrate") == 0) {
+        return s8_console_calibrate();
+    }
+    if (strcmp(argv[0], "abc") == 0) {
+        return s8_console_abc(argc, argv);
+    }
+    s8_console_usage();
+    return ESP_OK;
+}
+
+static void s8_console_register(void)
+{
+    static const esp_matter::console::command_t s8_command = {
+        .name = "s8",
+        .description = "Senseair S8 sensor control. "
+                       "Usage: matter esp s8 <status|calibrate|abc [hours]>",
+        .handler = s8_console_handler,
+    };
+    esp_matter::console::init();
+    esp_matter::console::add_commands(&s8_command, 1);
+}
+
+#endif // CONFIG_ENABLE_CHIP_SHELL
+
 /* ---------------------------------------------------------------------------
  * Matter plumbing
  * ------------------------------------------------------------------------ */
@@ -515,6 +696,10 @@ extern "C" void app_main()
         s_commissioned = chip::Server::GetInstance().GetFabricTable().FabricCount() > 0;
     }
     ESP_LOGI(TAG, "Commissioned: %s", s_commissioned ? "yes" : "no");
+
+#if CONFIG_ENABLE_CHIP_SHELL
+    s8_console_register();
+#endif
 
     xTaskCreate(sensor_task, "s8_poll", 4096, nullptr, 5, nullptr);
     xTaskCreate(button_task, "button", 4096, nullptr, 5, nullptr);

@@ -67,6 +67,37 @@ esp_err_t s8_read_sensor_type_id(uint32_t *type_id);
 /** Log firmware version, sensor ID and type ID — useful as a startup sanity check. */
 void s8_log_device_info(void);
 
+/* ABC (Automatic Baseline Calibration) period, in hours. */
+#define S8_ABC_PERIOD_DEFAULT_HOURS 180 /* 7.5 days, the sensor's own default */
+#define S8_ABC_PERIOD_MAX_HOURS     4800
+#define S8_ABC_DISABLED             0
+
+/**
+ * Run a manual background calibration.
+ *
+ * The sensor takes whatever it is measuring at that moment and defines it as
+ * 400 ppm, so it must be in fresh air and settled before this is called. Note the
+ * target is exactly 400 ppm while real outdoor air is now above 420 ppm, so a freshly
+ * calibrated sensor reads slightly low against outdoor reference.
+ *
+ * Blocks for up to ~15 s waiting for the sensor to confirm, since the calibration is
+ * applied on its next measurement cycle. Returns ESP_ERR_TIMEOUT if the sensor never
+ * sets the acknowledgement bit, meaning the calibration did NOT take effect.
+ */
+esp_err_t s8_calibrate_background(void);
+
+/** Read the ABC period in hours (0 means ABC is disabled). */
+esp_err_t s8_get_abc_period(uint16_t *hours);
+
+/**
+ * Set the ABC period in hours; 0 disables ABC entirely.
+ *
+ * This writes to the sensor's own non-volatile memory and persists across power
+ * cycles, so only call it on an explicit request -- never apply it from config on
+ * every boot.
+ */
+esp_err_t s8_set_abc_period(uint16_t hours);
+
 #ifdef __cplusplus
 }
 #endif

@@ -44,6 +44,10 @@ CONFIG_ENABLE_ESP32_DEVICE_INSTANCE_INFO_PROVIDER=y
 # never starts. It must match the partition name in partitions.csv.
 CONFIG_CHIP_FACTORY_NAMESPACE_PARTITION_LABEL="fctry"
 
+# Serial console over the same USB Serial/JTAG the logs use, for `matter esp s8 ...`
+# (sensor status, manual calibration, ABC period).
+CONFIG_ENABLE_CHIP_SHELL=y
+
 # OTA requestor is off for now; the partition table above is already OTA-capable
 # so it can be turned on later without a layout change.
 CONFIG_ENABLE_OTA_REQUESTOR=n

@@ -167,6 +167,45 @@ against `./tools/mfg.sh list`:
 chip[DIS]: Advertise commission parameter vendorID=65522 productID=32769 discriminator=3375
 ```
 
+## Calibration
+
+The firmware exposes a serial console over the same USB Serial/JTAG the logs use, so
+it works inside `./tools/monitor.sh` — type a line and press Enter:
+
+```
+matter esp s8 status         sensor identity, current reading, ABC period, core temp
+matter esp s8 calibrate      manual background calibration
+matter esp s8 abc            show the ABC period
+matter esp s8 abc <hours>    set it; 0 disables ABC (max 4800)
+```
+
+**Background calibration takes whatever the sensor is reading at that moment and
+defines it as 400 ppm.** There are no preconditions enforced in firmware, so it is on
+you to have the sensor in settled fresh air first — running it indoors at 1200 ppm
+leaves the sensor reading roughly 800 ppm low until it is corrected. The command
+prints the reading before and after, which is the only record of how far it moved,
+and reports whether the sensor actually acknowledged the calibration.
+
+Note the target is exactly 400 ppm while outdoor air is now above 420 ppm, so a
+freshly calibrated sensor reads slightly low against an outdoor reference.
+
+### ABC
+
+Automatic Baseline Calibration is on by default with a 180-hour (7.5 day) period. It
+assumes the lowest reading in each window is fresh air and corrects toward that, which
+keeps the sensor honest in a room that gets aired out — with no user action at all.
+
+In a space that never reaches ~400 ppm — a continuously occupied bedroom, a grow tent,
+a small office — ABC works against you, dragging the calibration off over time. There,
+disable it and calibrate manually instead:
+
+```
+matter esp s8 abc 0
+```
+
+The period lives in the sensor's own non-volatile memory and survives power cycles, so
+it is only ever written on an explicit command, never applied from config at boot.
+
 ## Commissioning
 
 Use the manual pairing code or QR image from `./tools/mfg.sh list`.
