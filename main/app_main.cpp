@@ -27,6 +27,9 @@
 #include <esp_matter.h>
 #if CONFIG_ENABLE_CHIP_SHELL
 #include <esp_matter_console.h>
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include <driver/usb_serial_jtag.h>
+#endif
 #endif
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -471,6 +474,13 @@ static esp_err_t s8_console_handler(int argc, char **argv)
 
 static void s8_console_register()
 {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    if (!usb_serial_jtag_is_connected()) {
+        ESP_LOGI(TAG, "No USB host attached; not starting the Matter shell");
+        return;
+    }
+#endif
+
     static constexpr esp_matter::console::command_t s8_command = {
         .name = "s8",
         .description = "Senseair S8 sensor control. "
