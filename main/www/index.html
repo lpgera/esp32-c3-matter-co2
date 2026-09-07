@@ -122,13 +122,11 @@ hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
 "use strict";
 const $ = (id) => document.getElementById(id);
 
-/*
- * The device serves only two sockets at a time, so this never runs two requests
- * at once: the poll is paused while an action is in flight, and buttons are
- * disabled until it returns.
- */
 let busy = false;
 let pollTimer = null;
+
+let rebootWatch = null;
+let lastUptime = null;
 
 function show(el, text, kind) {
   el.textContent = text;
@@ -197,6 +195,14 @@ function render(s) {
   }
 
   const d = s.device || {};
+  if (typeof d.uptime_s === "number") {
+    if (rebootWatch !== null && d.uptime_s < rebootWatch) {
+      rebootWatch = null;
+      $("rebootBtn").disabled = false;
+      show($("deviceMsg"), "");
+    }
+    lastUptime = d.uptime_s;
+  }
   $("uptime").textContent = fmtDuration(d.uptime_s || 0);
   $("temp").textContent = d.core_temp_c === null || d.core_temp_c === undefined
     ? "—" : d.core_temp_c.toFixed(1) + " °C";
@@ -222,8 +228,6 @@ const CAL_MESSAGES = {
   ok: ["Calibration acknowledged by the sensor. Note it targets exactly 400 ppm " +
        "while outdoor air is now above 420 ppm, so expect to read slightly low " +
        "against an outdoor reference.", "ok"],
-  /* Deliberately not an invitation to retry: a second calibration on top of a
-     first that did apply would compound the error. */
   timeout: ["The sensor did not acknowledge in time. It may still have calibrated — " +
             "compare the reading above against what it was before, and check the " +
             "sensor status, rather than calibrating again straight away.", "warn"],
@@ -266,9 +270,10 @@ async function poll() {
       $("conn").textContent = "Lost contact with the device";
     }
   }
-  /* Faster while a calibration is in flight so its outcome shows up promptly. */
-  const running = $("calBtn").disabled;
-  pollTimer = setTimeout(poll, running ? 1500 : 5000);
+  /* Faster while waiting on something -- a calibration to finish, or the device
+   * to come back from a reboot -- so the outcome shows up promptly. */
+  const waiting = $("calBtn").disabled || rebootWatch !== null;
+  pollTimer = setTimeout(poll, waiting ? 1500 : 5000);
 }
 
 $("abcSet").addEventListener("click", async () => {
@@ -301,10 +306,18 @@ $("calBtn").addEventListener("click", async () => {
 $("rebootBtn").addEventListener("click", async () => {
   $("rebootBtn").disabled = true;
   const res = await post("/api/reboot");
-  show($("deviceMsg"), res && res.ok
-    ? "Rebooting. This page will reconnect on its own in a few seconds."
-    : "Could not reboot the device.", res && res.ok ? "ok" : "err");
-  setTimeout(() => { $("rebootBtn").disabled = false; }, 8000);
+  if (!res || !res.ok) {
+    $("rebootBtn").disabled = false;
+    show($("deviceMsg"), "Could not reboot the device.", "err");
+    return;
+  }
+  /* No reading yet means there is no uptime to compare against, so accept the
+   * first one that arrives. */
+  rebootWatch = lastUptime === null ? Infinity : lastUptime;
+  show($("deviceMsg"), "Rebooting. This message will clear once the device is back.", "ok");
+  /* If it never comes back, do not leave the button dead: rebootWatch stays set,
+   * so the message still clears if it turns up late. */
+  setTimeout(() => { $("rebootBtn").disabled = false; }, 15000);
 });
 
 $("resetConfirm").addEventListener("input", (e) => {
