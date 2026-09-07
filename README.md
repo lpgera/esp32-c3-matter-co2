@@ -12,6 +12,9 @@ The device appears on a Matter fabric as an **Air Quality Sensor** on endpoint 1
 Each unit is flashed with its **own factory partition**, so every board has a unique
 Device Attestation Certificate, passcode, discriminator and pairing code.
 
+It also serves a small [web interface](#web-interface) on the local network for
+status, calibration and ABC control — the things a Matter controller does not expose.
+
 ## Components
 
 - ESP32-C3 (DevKitM-1 or similar, 4 MB flash)
@@ -45,13 +48,10 @@ The onboard LED (GPIO 8) reports state:
 Each transition is also logged, e.g. `Status LED: off (on network)`, so the state is
 visible over serial as well.
 
-The BOOT button (GPIO 9):
-
-- **short press** — logs a snapshot to the console: core temperature, CPU frequency,
-  S8 firmware version, sensor ID, meter status and the current CO2 reading
-- **hold 5 seconds** — factory reset. This clears the fabric and the stored Wi-Fi
-  credentials, but *not* the `fctry` partition, so the device keeps its DAC and
-  pairing code and can be re-commissioned with the same QR.
+The BOOT button (GPIO 9) does one thing: **hold it 5 seconds** for a factory reset.
+That clears the fabric and the stored Wi-Fi credentials, but *not* the `fctry`
+partition, so the device keeps its DAC and pairing code and can be re-commissioned
+with the same QR.
 
 ## Prerequisites
 
@@ -167,27 +167,50 @@ against `./tools/mfg.sh list`:
 chip[DIS]: Advertise commission parameter vendorID=65522 productID=32769 discriminator=3375
 ```
 
+## Web interface
+
+Once the device is on the network it serves a small control panel on port 80. Find
+its address from the serial log or your router.
+
+The page shows the current reading and its air quality band, the ABC period, sensor
+firmware and ID, decoded MeterStatus fault flags, uptime, core temperature, free
+heap, Wi-Fi SSID and signal strength, both IP addresses and whether the device is
+commissioned. It refreshes every five seconds. From it, you can set the ABC period,
+run a manual calibration, reboot and factory reset.
+
+The page is a single self-contained document, gzipped at build time and served
+straight out of flash — about 4 KB on the wire, no external requests.
+
+> **There is no authentication and no TLS.** Anyone who can reach the device on your
+> network can recalibrate it, reboot it, or factory reset it out of its Matter
+> fabric. That is a deliberate trade for a LAN-only sensor: HTTPS alongside Matter
+> does not fit in an ESP32-C3's RAM, and a password sent over plain HTTP would only
+> look like security. Keep the device on a network you trust, or on an IoT VLAN.
+
+The same endpoints are usable directly, which is handy for scripting:
+
+```bash
+curl -s http://<ip>/api/status
+curl -s -X POST http://<ip>/api/abc -H 'Content-Type: application/json' -d '{"hours":0}'
+curl -s -X POST http://<ip>/api/calibrate
+curl -s -X POST http://<ip>/api/reboot
+curl -s -X POST http://<ip>/api/factory-reset
+```
+
+`/api/calibrate` returns `202` immediately and the calibration runs in the
+background; poll `/api/status` and watch `calibration.state` go from `running` to
+`ok`, `timeout` or `failed`.
+
+The device serves **two connections at a time** — enough for the page, deliberately
+not enough to be a general-purpose server. Extra connections are dropped
+least-recently-used rather than queued.
+
 ## Calibration
-
-The firmware exposes a serial console over the same USB Serial/JTAG the logs use, so
-it works inside `./tools/monitor.sh` — type a line and press Enter:
-
-```
-matter esp s8 status         sensor identity, current reading, ABC period, core temp
-matter esp s8 calibrate      manual background calibration
-matter esp s8 abc            show the ABC period
-matter esp s8 abc <hours>    set it; 0 disables ABC (max 4800)
-```
 
 **Background calibration takes whatever the sensor is reading at that moment and
 defines it as 400 ppm.** There are no preconditions enforced in firmware, so it is on
 you to have the sensor in settled fresh air first — running it indoors at 1200 ppm
-leaves the sensor reading roughly 800 ppm low until it is corrected. The command
-prints the reading before and after, which is the only record of how far it moved,
-and reports whether the sensor actually acknowledged the calibration.
-
-Note the target is exactly 400 ppm while outdoor air is now above 420 ppm, so a
-freshly calibrated sensor reads slightly low against an outdoor reference.
+leaves the sensor reading roughly 800 ppm low until it is corrected.
 
 ### ABC
 
@@ -195,16 +218,12 @@ Automatic Baseline Calibration is on by default with a 180-hour (7.5 day) period
 assumes the lowest reading in each window is fresh air and corrects toward that, which
 keeps the sensor honest in a room that gets aired out — with no user action at all.
 
-In a space that never reaches ~400 ppm — a continuously occupied bedroom, a grow tent,
-a small office — ABC works against you, dragging the calibration off over time. There,
-disable it and calibrate manually instead:
-
-```
-matter esp s8 abc 0
-```
+In a space that never reaches ~400 ppm — a continuously occupied bedroom, a small office
+— ABC works against you, dragging the calibration off over time. There, set the period 
+to 0 to disable it and calibrate manually instead.
 
 The period lives in the sensor's own non-volatile memory and survives power cycles, so
-it is only ever written on an explicit command, never applied from config at boot.
+it is only ever written on an explicit request, never applied from config at boot.
 
 ## Commissioning
 
@@ -228,8 +247,11 @@ the top of `tools/mfg.sh` — the pipeline itself does not change.
 
 | Path | Purpose |
 | :--- | :--- |
-| `main/app_main.cpp` | Matter node, air quality endpoint, sensor polling task |
+| `main/app_main.cpp` | Matter node, air quality endpoint, sensor polling and calibration task |
 | `main/s8_uart.c` | Senseair S8 driver (Modbus RTU over UART) |
+| `main/app_state.h` | The state the web UI reads and drives, owned by the sensor task |
+| `main/web_ui.cpp` | HTTP server, JSON API, embedded page |
+| `main/www/index.html` | The control panel; gzipped at build time and embedded |
 | `main/Kconfig.projbuild` | S8 pins, poll interval, status LED |
 | `partitions.csv` | 4 MB layout including the `fctry` partition at `0x3E0000` |
 | `tools/_docker.sh` | Image pin (`espressif/esp-matter:release-v1.6`), container + device plumbing |

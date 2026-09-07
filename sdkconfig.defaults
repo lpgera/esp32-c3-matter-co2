@@ -44,9 +44,14 @@ CONFIG_ENABLE_ESP32_DEVICE_INSTANCE_INFO_PROVIDER=y
 # never starts. It must match the partition name in partitions.csv.
 CONFIG_CHIP_FACTORY_NAMESPACE_PARTITION_LABEL="fctry"
 
-# Serial console over the same USB Serial/JTAG the logs use, for `matter esp s8 ...`
-# (sensor status, manual calibration, ABC period).
-CONFIG_ENABLE_CHIP_SHELL=y
+# The CHIP shell is off: control lives in the web UI (main/www/index.html).
+CONFIG_ENABLE_CHIP_SHELL=n
+
+# Web UI. Two sockets is what a Matter app on a C3 has the heap for; the page is a
+# single self-contained document so it never needs more. The request buffers are
+# well above what the handful of short URIs and small JSON bodies below need.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=512
+CONFIG_HTTPD_MAX_URI_LEN=128
 
 # OTA requestor is off for now; the partition table above is already OTA-capable
 # so it can be turned on later without a layout change.

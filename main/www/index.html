@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CO2 Sensor</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f4; --card: #fff; --fg: #1b1b1a; --dim: #6b6b66;
+  --line: #e0e0da; --accent: #2f6f4e; --warn: #8a5a00; --bad: #a32b1c;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#161917; --card:#1f2320; --fg:#e8e8e4; --dim:#9a9a92;
+          --line:#31352f; --accent:#7fc4a0; --warn:#e0a94a; --bad:#e8776a; }
+}
+* { box-sizing: border-box; }
+body { margin:0; padding:1rem; background:var(--bg); color:var(--fg);
+       font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+main { max-width:34rem; margin:0 auto; }
+h1 { font-size:1.1rem; margin:0 0 .25rem; }
+h2 { font-size:.8rem; text-transform:uppercase; letter-spacing:.06em;
+     color:var(--dim); margin:0 0 .6rem; font-weight:600; }
+.sub { color:var(--dim); font-size:.85rem; margin:0 0 1rem; }
+section { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:1rem; margin-bottom:1rem; }
+.ppm { font-size:2.6rem; font-weight:600; line-height:1.1; }
+.ppm .unit { font-size:1rem; font-weight:400; color:var(--dim); }
+.band { font-size:.9rem; color:var(--dim); margin-top:.15rem; }
+dl { display:grid; grid-template-columns:auto 1fr; gap:.35rem 1rem; margin:0; }
+dt { color:var(--dim); }
+dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+button { font:inherit; padding:.5rem .9rem; border-radius:7px; cursor:pointer;
+         border:1px solid var(--line); background:var(--card); color:var(--fg); }
+button:disabled { opacity:.45; cursor:not-allowed; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { border-color:var(--bad); color:var(--bad); }
+input { font:inherit; padding:.5rem; border-radius:7px; border:1px solid var(--line);
+        background:var(--bg); color:var(--fg); width:7rem; }
+.row { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+.note { font-size:.83rem; color:var(--dim); margin:.6rem 0 0; }
+.msg { font-size:.85rem; margin-top:.6rem; padding:.5rem .7rem; border-radius:7px;
+       border:1px solid var(--line); }
+.msg.err { color:var(--bad); border-color:var(--bad); }
+.msg.warn { color:var(--warn); border-color:var(--warn); }
+.msg.ok { color:var(--accent); border-color:var(--accent); }
+.stale { color:var(--warn); }
+[hidden] { display:none !important; }
+hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CO<sub>2</sub> Sensor</h1>
+  <p class="sub" id="conn">Connecting&hellip;</p>
+
+  <section>
+    <div class="ppm"><span id="ppm">-</span> <span class="unit">ppm</span></div>
+    <div class="band" id="band"></div>
+    <div class="msg err" id="meter" hidden></div>
+  </section>
+
+  <section>
+    <h2>Calibration</h2>
+    <dl>
+      <dt>ABC period</dt><dd id="abc">-</dd>
+    </dl>
+    <hr>
+    <div class="row">
+      <input type="number" id="abcInput" min="0" step="1" placeholder="hours">
+      <button id="abcSet">Set ABC period</button>
+    </div>
+    <p class="note">0 disables automatic baseline calibration. The value lives in the
+      sensor module's own memory and survives a power cycle. ABC assumes the lowest reading
+      in each window is fresh air - helpful in a room that gets aired out,
+      harmful in one that is always occupied.</p>
+    <hr>
+    <div class="row">
+      <button id="calBtn">Calibrate now</button>
+      <span id="calState" class="note"></span>
+    </div>
+    <p class="note"><strong>Background calibration defines whatever the sensor reads
+      right now as 400&nbsp;ppm.</strong> Put it in settled fresh air first.
+      Takes up to 15&nbsp;seconds.</p>
+    <div class="msg" id="calMsg" hidden></div>
+  </section>
+
+  <section>
+    <h2>Status</h2>
+    <dl>
+      <dt>Uptime</dt><dd id="uptime">-</dd>
+      <dt>Core temperature</dt><dd id="temp">-</dd>
+      <dt>Free memory</dt><dd id="heap">-</dd>
+      <dt>Lowest ever free</dt><dd id="heapMin">-</dd>
+      <dt>Wi-Fi</dt><dd id="wifi">-</dd>
+      <dt>IPv4</dt><dd id="ipv4">-</dd>
+      <dt>IPv6</dt><dd id="ipv6">-</dd>
+      <dt>Matter</dt><dd id="matter">-</dd>
+      <dt>Sensor firmware</dt><dd id="fw">-</dd>
+      <dt>Sensor ID</dt><dd id="sid">-</dd>
+      <dt>App version</dt><dd id="appver">-</dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Device</h2>
+    <div class="row">
+      <button id="rebootBtn">Reboot</button>
+    </div>
+    <hr>
+    <p class="note">Factory reset erases the Matter fabric. The device must be commissioned
+      again from its pairing code. Type <strong>RESET</strong> to enable the button.</p>
+    <div class="row">
+      <input type="text" id="resetConfirm" placeholder="RESET" autocomplete="off">
+      <button id="resetBtn" class="danger" disabled>Factory reset</button>
+    </div>
+    <div class="msg" id="deviceMsg" hidden></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+/*
+ * The device serves only two sockets at a time, so this never runs two requests
+ * at once: the poll is paused while an action is in flight, and buttons are
+ * disabled until it returns.
+ */
+let busy = false;
+let pollTimer = null;
+
+function show(el, text, kind) {
+  el.textContent = text;
+  el.className = "msg" + (kind ? " " + kind : "");
+  el.hidden = !text;
+}
+
+function fmtDuration(s) {
+  s = Math.floor(s);
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600);
+  const m = Math.floor(s % 3600 / 60);
+  if (d) return d + "d " + h + "h";
+  if (h) return h + "h " + m + "m";
+  if (m) return m + "m " + (s % 60) + "s";
+  return s + "s";
+}
+
+const fmtKiB = (b) => (b / 1024).toFixed(1) + " KiB";
+
+async function post(path, body) {
+  if (busy) return null;
+  busy = true;
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* empty or non-JSON body */ }
+    return { ok: res.ok, status: res.status, data };
+  } catch (e) {
+    return { ok: false, status: 0, data: { error: "the device did not respond" } };
+  } finally {
+    busy = false;
+  }
+}
+
+function render(s) {
+  $("conn").textContent = "Updated " + new Date().toLocaleTimeString();
+
+  const sensor = s.sensor || {};
+  if (sensor.valid && sensor.ppm !== null) {
+    $("ppm").textContent = sensor.ppm;
+    /* A reading much older than the 30 s poll means the sensor stopped answering. */
+    const stale = sensor.age_s > 90;
+    $("band").textContent = (sensor.air_quality || "") +
+      (stale ? " — last read " + fmtDuration(sensor.age_s) + " ago" : "");
+    $("band").className = "band" + (stale ? " stale" : "");
+  } else {
+    $("ppm").textContent = "—";
+    $("band").textContent = "no valid reading";
+    $("band").className = "band stale";
+  }
+
+  const flags = sensor.meter_status_flags || [];
+  show($("meter"), flags.length ? "Sensor reports: " + flags.join(", ") : "", "err");
+
+  $("abc").textContent = sensor.abc_hours === null || sensor.abc_hours === undefined
+    ? "—"
+    : (sensor.abc_hours === 0 ? "disabled" : sensor.abc_hours + " hours");
+  if (sensor.abc_max_hours) $("abcInput").max = sensor.abc_max_hours;
+  if (document.activeElement !== $("abcInput") && $("abcInput").value === "" &&
+      typeof sensor.abc_hours === "number") {
+    $("abcInput").value = sensor.abc_hours;
+  }
+
+  const d = s.device || {};
+  $("uptime").textContent = fmtDuration(d.uptime_s || 0);
+  $("temp").textContent = d.core_temp_c === null || d.core_temp_c === undefined
+    ? "—" : d.core_temp_c.toFixed(1) + " °C";
+  $("heap").textContent = fmtKiB(d.heap_free);
+  $("heapMin").textContent = fmtKiB(d.heap_min_free);
+  $("appver").textContent = d.firmware_version || "—";
+
+  const n = s.network || {};
+  $("wifi").textContent = n.ssid
+    ? n.ssid + " — " + n.rssi + " dBm (" + n.quality + ")"
+    : "not connected";
+  $("ipv4").textContent = n.ipv4 || "—";
+  $("ipv6").textContent = n.ipv6 || "—";
+  $("matter").textContent = n.commissioned ? "commissioned" : "not commissioned";
+
+  $("fw").textContent = sensor.firmware || "—";
+  $("sid").textContent = sensor.sensor_id || "—";
+
+  renderCalibration(s.calibration || {});
+}
+
+const CAL_MESSAGES = {
+  ok: ["Calibration acknowledged by the sensor. Note it targets exactly 400 ppm " +
+       "while outdoor air is now above 420 ppm, so expect to read slightly low " +
+       "against an outdoor reference.", "ok"],
+  /* Deliberately not an invitation to retry: a second calibration on top of a
+     first that did apply would compound the error. */
+  timeout: ["The sensor did not acknowledge in time. It may still have calibrated — " +
+            "compare the reading above against what it was before, and check the " +
+            "sensor status, rather than calibrating again straight away.", "warn"],
+  failed: ["The command did not reach the sensor; the calibration did not run.", "err"],
+};
+
+function renderCalibration(c) {
+  const running = c.state === "running";
+  $("calBtn").disabled = running;
+  $("calBtn").textContent = running ? "Calibrating…" : "Calibrate now";
+
+  let readings = "";
+  if (c.before_ppm !== undefined) {
+    readings = " Before: " + c.before_ppm + " ppm.";
+    if (c.after_ppm !== undefined) readings += " After: " + c.after_ppm + " ppm.";
+  }
+
+  if (running) {
+    $("calState").textContent = "waiting for the sensor…";
+    show($("calMsg"), "");
+    return;
+  }
+  $("calState").textContent = "";
+
+  const m = CAL_MESSAGES[c.state];
+  show($("calMsg"), m ? m[0] + readings : "", m ? m[1] : "");
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!busy) {
+    try {
+      const res = await fetch("/api/status");
+      if (res.ok) {
+        render(await res.json());
+      } else {
+        $("conn").textContent = "Device returned " + res.status;
+      }
+    } catch (e) {
+      $("conn").textContent = "Lost contact with the device";
+    }
+  }
+  /* Faster while a calibration is in flight so its outcome shows up promptly. */
+  const running = $("calBtn").disabled;
+  pollTimer = setTimeout(poll, running ? 1500 : 5000);
+}
+
+$("abcSet").addEventListener("click", async () => {
+  const raw = $("abcInput").value.trim();
+  if (raw === "") { show($("calMsg"), "Enter a number of hours.", "err"); return; }
+  $("abcSet").disabled = true;
+  const res = await post("/api/abc", { hours: Number(raw) });
+  $("abcSet").disabled = false;
+  if (res && res.ok) {
+    show($("calMsg"), Number(raw) === 0
+      ? "ABC disabled. The sensor will no longer self-correct, so calibrate it " +
+        "manually from time to time."
+      : "ABC period set to " + raw + " hours.", "ok");
+  } else {
+    show($("calMsg"), (res && res.data.error) || "Could not set the ABC period.", "err");
+  }
+  poll();
+});
+
+$("calBtn").addEventListener("click", async () => {
+  $("calBtn").disabled = true;
+  const res = await post("/api/calibrate");
+  if (!res || !res.ok) {
+    $("calBtn").disabled = false;
+    show($("calMsg"), (res && res.data.error) || "Could not start the calibration.", "err");
+  }
+  poll();
+});
+
+$("rebootBtn").addEventListener("click", async () => {
+  $("rebootBtn").disabled = true;
+  const res = await post("/api/reboot");
+  show($("deviceMsg"), res && res.ok
+    ? "Rebooting. This page will reconnect on its own in a few seconds."
+    : "Could not reboot the device.", res && res.ok ? "ok" : "err");
+  setTimeout(() => { $("rebootBtn").disabled = false; }, 8000);
+});
+
+$("resetConfirm").addEventListener("input", (e) => {
+  $("resetBtn").disabled = e.target.value.trim().toUpperCase() !== "RESET";
+});
+
+$("resetBtn").addEventListener("click", async () => {
+  $("resetBtn").disabled = true;
+  const res = await post("/api/factory-reset");
+  $("resetConfirm").value = "";
+  show($("deviceMsg"), res && res.ok
+    ? "Factory reset started. The device is rebooting and is no longer commissioned — " +
+      "pair it again using its original pairing code."
+    : "Could not factory reset the device.", res && res.ok ? "ok" : "err");
+});
+
+poll();
+</script>
+</body>
+</html>

@@ -10,9 +10,7 @@
  * pairing code. See tools/mfg.sh.
  */
 
-#include <cinttypes>
 #include <cstdlib>
-#include <cstring>
 
 #include <sdkconfig.h>
 
@@ -25,19 +23,15 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_matter.h>
-#if CONFIG_ENABLE_CHIP_SHELL
-#include <esp_matter_console.h>
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-#include <driver/usb_serial_jtag.h>
-#endif
-#endif
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <nvs_flash.h>
 
+#include "app_state.h"
 #include "s8_uart.h"
+#include "web_ui.h"
 
 static const char *TAG = "app_main";
 
@@ -64,16 +58,30 @@ static volatile bool s_have_ipv6 = false;
 
 static temperature_sensor_handle_t s_temp_sensor = nullptr;
 
-/* Read from both the polling task and the button task, so guard it. */
+/* Read from both the polling task and the HTTP handlers, so guard it. */
 static SemaphoreHandle_t s_temp_sensor_lock = nullptr;
 
 /*
- * Note this is the ESP32-C3 die temperature, not ambient: it sits well above room
- * temperature because the CPU and the Wi-Fi radio heat the package. It is useful for
- * spotting thermal drift or a poorly ventilated enclosure, not for measuring the room
- * -- which is why it is logged rather than published as a Matter temperature sensor.
+ * Everything the web UI reads about the sensor.
  */
-static bool read_core_temperature(float *celsius)
+static app_snapshot_t s_snapshot = {};
+static SemaphoreHandle_t s_state_lock = nullptr;
+static TaskHandle_t s_sensor_task = nullptr;
+
+/* Held only for the few instructions it takes to touch s_snapshot. */
+#define WITH_STATE_LOCK(body)                        \
+    do {                                             \
+        xSemaphoreTake(s_state_lock, portMAX_DELAY); \
+        body;                                        \
+        xSemaphoreGive(s_state_lock);                \
+    } while (0)
+
+extern "C" void app_state_get(app_snapshot_t *out)
+{
+    WITH_STATE_LOCK(*out = s_snapshot);
+}
+
+extern "C" bool app_read_core_temperature(float *celsius)
 {
     if (s_temp_sensor == nullptr) {
         return false;
@@ -92,7 +100,7 @@ static bool read_core_temperature(float *celsius)
 static void log_core_temperature()
 {
     float celsius = 0.0f;
-    if (read_core_temperature(&celsius)) {
+    if (app_read_core_temperature(&celsius)) {
         ESP_LOGI(TAG, "Core temperature: %.1f C", celsius);
     } else {
         ESP_LOGW(TAG, "Core temperature unavailable");
@@ -249,6 +257,20 @@ static AirQuality::AirQualityEnum air_quality_from_ppm(uint16_t ppm)
     return AirQuality::AirQualityEnum::kExtremelyPoor;
 }
 
+/* The same bands the controller sees, named for the status page. */
+extern "C" const char *app_air_quality_name(uint16_t ppm)
+{
+    switch (air_quality_from_ppm(ppm)) {
+    case AirQuality::AirQualityEnum::kGood:           return "Good";
+    case AirQuality::AirQualityEnum::kFair:           return "Fair";
+    case AirQuality::AirQualityEnum::kModerate:       return "Moderate";
+    case AirQuality::AirQualityEnum::kPoor:           return "Poor";
+    case AirQuality::AirQualityEnum::kVeryPoor:       return "Very poor";
+    case AirQuality::AirQualityEnum::kExtremelyPoor:  return "Extremely poor";
+    default:                                          return "Unknown";
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Sensor polling
  * ------------------------------------------------------------------------ */
@@ -290,6 +312,110 @@ static void publish_co2(uint16_t endpoint_id, bool valid, uint16_t ppm)
     });
 }
 
+static void read_sensor_identity()
+{
+    uint16_t firmware = 0;
+    uint32_t sensor_id = 0;
+    if (s8_read_firmware_version(&firmware) != ESP_OK ||
+        s8_read_sensor_id(&sensor_id) != ESP_OK) {
+        return;
+    }
+    WITH_STATE_LOCK({
+        s_snapshot.have_identity = true;
+        s_snapshot.firmware = firmware;
+        s_snapshot.sensor_id = sensor_id;
+    });
+}
+
+static void read_abc_period()
+{
+    uint16_t hours = 0;
+    if (s8_get_abc_period(&hours) != ESP_OK) {
+        return;
+    }
+    WITH_STATE_LOCK({
+        s_snapshot.have_abc = true;
+        s_snapshot.abc_hours = hours;
+    });
+}
+
+static void poll_sensor()
+{
+    uint16_t meter_status = 0;
+    const bool have_status = s8_read_meter_status(&meter_status) == ESP_OK;
+
+    uint16_t ppm = 0;
+    const esp_err_t err = s8_read_co2(&ppm);
+    const bool valid = err == ESP_OK;
+    if (valid) {
+        ESP_LOGI(TAG, "CO2: %u ppm", ppm);
+    } else {
+        ESP_LOGW(TAG, "CO2 read failed (%s); reporting null", esp_err_to_name(err));
+    }
+    publish_co2(s_air_quality_endpoint_id, valid, ppm);
+
+    WITH_STATE_LOCK({
+        s_snapshot.have_reading = true;
+        s_snapshot.valid = valid;
+        s_snapshot.read_at_us = esp_timer_get_time();
+        if (valid) {
+            s_snapshot.ppm = ppm;
+        }
+        if (have_status) {
+            s_snapshot.meter_status = meter_status;
+        }
+    });
+}
+
+static void run_calibration()
+{
+    uint16_t before = 0;
+    const bool have_before = s8_read_co2(&before) == ESP_OK;
+    WITH_STATE_LOCK({
+        s_snapshot.calib_have_before = have_before;
+        s_snapshot.calib_before_ppm = before;
+        s_snapshot.calib_have_after = false;
+    });
+
+    ESP_LOGW(TAG, "Running background calibration (the sensor must be in fresh air)");
+    const esp_err_t err = s8_calibrate_background();
+
+    uint16_t after = 0;
+    const bool have_after = s8_read_co2(&after) == ESP_OK;
+
+    calib_state_t state;
+    if (err == ESP_OK) {
+        state = CALIB_OK;
+        ESP_LOGI(TAG, "Calibration acknowledged by the sensor");
+    } else if (err == ESP_ERR_TIMEOUT) {
+        state = CALIB_TIMEOUT;
+        ESP_LOGE(TAG, "No acknowledgement in time; calibration unconfirmed");
+    } else {
+        state = CALIB_FAILED;
+        ESP_LOGE(TAG, "Calibration did not run: %s", esp_err_to_name(err));
+    }
+
+    WITH_STATE_LOCK({
+        s_snapshot.calib_state = state;
+        s_snapshot.calib_have_after = have_after;
+        s_snapshot.calib_after_ppm = after;
+    });
+}
+
+static bool calibration_pending()
+{
+    bool pending = false;
+    WITH_STATE_LOCK(pending = s_snapshot.calib_state == CALIB_RUNNING);
+    return pending;
+}
+
+static bool identity_incomplete()
+{
+    bool incomplete = false;
+    WITH_STATE_LOCK(incomplete = !s_snapshot.have_identity || !s_snapshot.have_abc);
+    return incomplete;
+}
+
 static void sensor_task(void *)
 {
     /* Give the sensor a moment to finish its own power-up before the first read. */
@@ -297,201 +423,81 @@ static void sensor_task(void *)
     s8_log_device_info();
 
     while (true) {
-        log_core_temperature();
-
-        uint16_t ppm = 0;
-        const esp_err_t err = s8_read_co2(&ppm);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "CO2: %u ppm", ppm);
-            publish_co2(s_air_quality_endpoint_id, true, ppm);
-        } else {
-            ESP_LOGW(TAG, "CO2 read failed (%s); reporting null", esp_err_to_name(err));
-            publish_co2(s_air_quality_endpoint_id, false, 0);
+        /* Calibration first, so the poll that follows reports the new baseline
+         * straight away rather than a reading up to one interval old. */
+        if (calibration_pending()) {
+            run_calibration();
         }
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_S8_POLL_INTERVAL_SECONDS * 1000));
+
+        /* Normally only the first pass does any work here. */
+        if (identity_incomplete()) {
+            read_sensor_identity();
+            read_abc_period();
+        }
+
+        log_core_temperature();
+        poll_sensor();
+
+        /*
+         * A notification cuts the wait short, so a calibration requested over the
+         * web starts within a second or so instead of on the next poll.
+         */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CONFIG_S8_POLL_INTERVAL_SECONDS * 1000));
     }
 }
-
 
 /* ---------------------------------------------------------------------------
- * Console commands
+ * Actions the web UI drives (declared in app_state.h)
  * ------------------------------------------------------------------------ */
 
-#if CONFIG_ENABLE_CHIP_SHELL
-
-static void s8_console_usage()
+extern "C" bool app_is_commissioned(void)
 {
-    printf("Usage: matter esp s8 <command>\n"
-           "  status          sensor identity, current reading and ABC period\n"
-           "  calibrate       run a manual background calibration\n"
-           "  abc             show the ABC period\n"
-           "  abc <hours>     set the ABC period; 0 disables ABC (max %d)\n",
-           S8_ABC_PERIOD_MAX_HOURS);
+    return s_commissioned;
 }
 
-static esp_err_t s8_console_status()
+extern "C" esp_err_t app_request_calibration(void)
 {
-    uint16_t firmware = 0;
-    if (s8_read_firmware_version(&firmware) == ESP_OK) {
-        printf("firmware      : %u.%u\n", firmware >> 8, firmware & 0xFF);
+    if (s_sensor_task == nullptr) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    uint32_t sensor_id = 0;
-    if (s8_read_sensor_id(&sensor_id) == ESP_OK) {
-        printf("sensor id     : 0x%08" PRIx32 "\n", sensor_id);
-    }
-
-    uint16_t status = 0;
-    if (s8_read_meter_status(&status) == ESP_OK) {
-        printf("meter status  : 0x%04x%s\n", status,
-               (status & S8_MASK_METER_ANY_ERROR) ? " (ERROR FLAGS SET)" : " (ok)");
-    }
-
-    uint16_t ppm = 0;
-    if (s8_read_co2(&ppm) == ESP_OK) {
-        printf("co2           : %u ppm\n", ppm);
-    } else {
-        printf("co2           : read failed\n");
-    }
-
-    uint16_t abc_hours = 0;
-    if (s8_get_abc_period(&abc_hours) == ESP_OK) {
-        if (abc_hours == S8_ABC_DISABLED) {
-            printf("abc period    : disabled\n");
-        } else {
-            printf("abc period    : %u hours\n", abc_hours);
+    /* The idle -> running transition under the lock is what makes two concurrent
+     * requests impossible; whichever loses sees RUNNING and is rejected. */
+    bool started = false;
+    WITH_STATE_LOCK({
+        if (s_snapshot.calib_state != CALIB_RUNNING) {
+            s_snapshot.calib_state = CALIB_RUNNING;
+            s_snapshot.calib_have_before = false;
+            s_snapshot.calib_have_after = false;
+            started = true;
         }
+    });
+    if (!started) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    float celsius = 0.0f;
-    if (read_core_temperature(&celsius)) {
-        printf("core temp     : %.1f C\n", celsius);
-    }
+    xTaskNotifyGive(s_sensor_task);
     return ESP_OK;
 }
 
-static esp_err_t s8_console_calibrate()
+extern "C" esp_err_t app_set_abc_period(uint16_t hours)
 {
-    /*
-     * Report the pre-calibration reading first: after this the sensor defines that
-     * value as 400 ppm, so it is the only record of how far it was moved.
-     */
-    uint16_t before = 0;
-    if (s8_read_co2(&before) == ESP_OK) {
-        printf("reading before calibration: %u ppm\n", before);
-    } else {
-        printf("warning: could not read CO2 before calibrating\n");
+    /* Refuse rather than interleave Modbus writes with a calibration in progress. */
+    if (calibration_pending()) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    printf("calibrating (the sensor must be in settled fresh air)...\n");
-    const esp_err_t err = s8_calibrate_background();
+    const esp_err_t err = s8_set_abc_period(hours);
     if (err != ESP_OK) {
-        printf("calibration NOT CONFIRMED: %s\n", esp_err_to_name(err));
-        if (err == ESP_ERR_TIMEOUT) {
-            /*
-             * A timeout only means the acknowledgement bit was not seen in time. The
-             * sensor may still have calibrated, so do not claim the old calibration
-             * survived -- saying so could prompt a second, compounding calibration.
-             */
-            printf("the sensor did not acknowledge in time; it may still have\n"
-                   "calibrated. Check 'matter esp s8 status' before retrying, and\n"
-                   "compare the reading against what it was before.\n");
-        } else {
-            printf("the command did not reach the sensor; calibration did not run\n");
-        }
         return err;
     }
-
-    printf("calibration acknowledged by the sensor\n");
-    uint16_t after = 0;
-    if (s8_read_co2(&after) == ESP_OK) {
-        printf("reading after calibration : %u ppm\n", after);
-    }
-    printf("note: background calibration targets exactly 400 ppm, while outdoor air is\n"
-           "      now above 420 ppm, so expect to read slightly low against outdoors\n");
+    WITH_STATE_LOCK({
+        s_snapshot.have_abc = true;
+        s_snapshot.abc_hours = hours;
+    });
     return ESP_OK;
 }
 
-static esp_err_t s8_console_abc(int argc, char **argv)
-{
-    if (argc < 2) {
-        uint16_t hours = 0;
-        const esp_err_t err = s8_get_abc_period(&hours);
-        if (err != ESP_OK) {
-            printf("could not read the ABC period: %s\n", esp_err_to_name(err));
-            return err;
-        }
-        if (hours == S8_ABC_DISABLED) {
-            printf("abc period: disabled\n");
-        } else {
-            printf("abc period: %u hours\n", hours);
-        }
-        return ESP_OK;
-    }
-
-    char *end = nullptr;
-    const long requested = strtol(argv[1], &end, 10);
-    if (end == argv[1] || *end != '\0' || requested < 0 || requested > S8_ABC_PERIOD_MAX_HOURS) {
-        printf("invalid ABC period '%s'; expected 0..%d hours\n", argv[1],
-               S8_ABC_PERIOD_MAX_HOURS);
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    const esp_err_t err = s8_set_abc_period(static_cast<uint16_t>(requested));
-    if (err != ESP_OK) {
-        printf("could not set the ABC period: %s\n", esp_err_to_name(err));
-        return err;
-    }
-
-    if (requested == S8_ABC_DISABLED) {
-        printf("ABC disabled -- the sensor will no longer self-correct, so calibrate it\n"
-               "manually from time to time\n");
-    } else {
-        printf("ABC period set to %ld hours\n", requested);
-    }
-    printf("(stored in the sensor's own memory; it survives a power cycle)\n");
-    return ESP_OK;
-}
-
-static esp_err_t s8_console_handler(int argc, char **argv)
-{
-    if (argc < 1) {
-        s8_console_usage();
-        return ESP_OK;
-    }
-    if (strcmp(argv[0], "status") == 0) {
-        return s8_console_status();
-    }
-    if (strcmp(argv[0], "calibrate") == 0) {
-        return s8_console_calibrate();
-    }
-    if (strcmp(argv[0], "abc") == 0) {
-        return s8_console_abc(argc, argv);
-    }
-    s8_console_usage();
-    return ESP_OK;
-}
-
-static void s8_console_register()
-{
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-    if (!usb_serial_jtag_is_connected()) {
-        ESP_LOGI(TAG, "No USB host attached; not starting the Matter shell");
-        return;
-    }
-#endif
-
-    static constexpr esp_matter::console::command_t s8_command = {
-        .name = "s8",
-        .description = "Senseair S8 sensor control. "
-                       "Usage: matter esp s8 <status|calibrate|abc [hours]>",
-        .handler = s8_console_handler,
-    };
-    esp_matter::console::init();
-    esp_matter::console::add_commands(&s8_command, 1);
-}
-
-#endif // CONFIG_ENABLE_CHIP_SHELL
 
 /* ---------------------------------------------------------------------------
  * Matter plumbing
@@ -533,12 +539,14 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
         switch (event->InterfaceIpAddressChanged.Type) {
         case chip::DeviceLayer::InterfaceIpChangeType::kIpV4_Assigned:
             s_have_ipv4 = true;
+            web_ui_start();
             break;
         case chip::DeviceLayer::InterfaceIpChangeType::kIpV4_Lost:
             s_have_ipv4 = false;
             break;
         case chip::DeviceLayer::InterfaceIpChangeType::kIpV6_Assigned:
             s_have_ipv6 = true;
+            web_ui_start();
             break;
         case chip::DeviceLayer::InterfaceIpChangeType::kIpV6_Lost:
             s_have_ipv6 = false;
@@ -584,6 +592,15 @@ extern "C" void app_main()
 
     status_led_init();
     status_led_set(false);
+
+    /* Created before esp_matter::start(): an already-provisioned device can be
+     * handed an address -- and so serve its first web request -- before app_main
+     * reaches xTaskCreate() below. */
+    s_state_lock = xSemaphoreCreateMutex();
+    if (s_state_lock == nullptr) {
+        ESP_LOGE(TAG, "Could not create the state lock");
+        abort();
+    }
 
     /* Not fatal: reads simply report failure if the sensor is unavailable. */
     s_temp_sensor_lock = xSemaphoreCreateMutex();
@@ -662,11 +679,7 @@ extern "C" void app_main()
     }
     ESP_LOGI(TAG, "Commissioned: %s", s_commissioned ? "yes" : "no");
 
-#if CONFIG_ENABLE_CHIP_SHELL
-    s8_console_register();
-#endif
-
-    xTaskCreate(sensor_task, "s8_poll", 4096, nullptr, 5, nullptr);
+    xTaskCreate(sensor_task, "s8_poll", 4096, nullptr, 5, &s_sensor_task);
     xTaskCreate(button_task, "button", 4096, nullptr, 5, nullptr);
     xTaskCreate(status_led_task, "status_led", 2048, nullptr, 4, nullptr);
 }
