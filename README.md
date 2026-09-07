@@ -265,6 +265,11 @@ defines it as 400 ppm.** There are no preconditions enforced in firmware, so it 
 you to have the sensor in settled fresh air first — running it indoors at 1200 ppm
 leaves the sensor reading roughly 800 ppm low until it is corrected.
 
+The whole thing takes up to about half a minute. The sensor acknowledges the command
+within ~15 s, but its CO2 value lives in a register it only rewrites at the end of a
+measurement cycle, so the firmware waits a further 10 s before taking the "after"
+reading — otherwise that reading is just the pre-calibration measurement again.
+
 ### ABC
 
 Automatic Baseline Calibration is on by default with a 180-hour (7.5 day) period. It

@@ -380,9 +380,6 @@ static void run_calibration()
     ESP_LOGW(TAG, "Running background calibration (the sensor must be in fresh air)");
     const esp_err_t err = s8_calibrate_background();
 
-    uint16_t after = 0;
-    const bool have_after = s8_read_co2(&after) == ESP_OK;
-
     calib_state_t state;
     if (err == ESP_OK) {
         state = CALIB_OK;
@@ -393,6 +390,21 @@ static void run_calibration()
     } else {
         state = CALIB_FAILED;
         ESP_LOGE(TAG, "Calibration did not run: %s", esp_err_to_name(err));
+    }
+
+    /*
+     * Only worth an "after" reading if the calibration may actually have applied.
+     * When the command never reached the sensor there is nothing to show, and
+     * printing an unchanged number would imply a calibration had happened.
+     */
+    uint16_t after = 0;
+    bool have_after = false;
+    if (state != CALIB_FAILED) {
+        vTaskDelay(pdMS_TO_TICKS(S8_POST_CALIBRATION_SETTLE_MS));
+        have_after = s8_read_co2(&after) == ESP_OK;
+        if (have_after) {
+            ESP_LOGI(TAG, "Reading after calibration: %u ppm (was %u)", after, before);
+        }
     }
 
     WITH_STATE_LOCK({

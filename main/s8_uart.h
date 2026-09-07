@@ -73,6 +73,18 @@ void s8_log_device_info(void);
  */
 esp_err_t s8_calibrate_background(void);
 
+/**
+ * How long to leave the sensor alone after a calibration before its reading means
+ * anything.
+ *
+ * The CO2 value lives in an input register that the S8 only rewrites at the end of a
+ * measurement cycle (~4 s). The calibration acknowledgement arrives before that
+ * register catches up, so reading it straight away returns the last *pre*-calibration
+ * measurement -- which is why the before and after readings used to be identical.
+ * Two and a half cycles is enough to be certain of crossing a boundary.
+ */
+#define S8_POST_CALIBRATION_SETTLE_MS 10000
+
 /** Read the ABC period in hours (0 means ABC is disabled). */
 esp_err_t s8_get_abc_period(uint16_t *hours);
 
