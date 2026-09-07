@@ -8,7 +8,9 @@ if(NOT DEFINED ENV{ESP_MATTER_PATH})
     message(FATAL_ERROR "ESP_MATTER_PATH is not set — build via ./tools/idf.sh")
 endif(NOT DEFINED ENV{ESP_MATTER_PATH})
 
-set(PROJECT_VER "1.0")
+# PROJECT_VER is deliberately not set: ESP-IDF derives it from `git describe`, which
+# makes the version the web UI and Matter controllers report actually track the build.
+# A hard-coded string here would make every OTA look like the image it replaced.
 set(PROJECT_VER_NUMBER 1)
 
 set(ESP_MATTER_PATH $ENV{ESP_MATTER_PATH})

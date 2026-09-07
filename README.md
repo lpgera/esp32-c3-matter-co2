@@ -175,8 +175,9 @@ its address from the serial log or your router.
 The page shows the current reading and its air quality band, the ABC period, sensor
 firmware and ID, decoded MeterStatus fault flags, uptime, core temperature, free
 heap, Wi-Fi SSID and signal strength, both IP addresses and whether the device is
-commissioned. It refreshes every five seconds. From it, you can set the ABC period,
-run a manual calibration, reboot and factory reset.
+commissioned, and which OTA slot is running. It refreshes every five seconds. From
+it, you can set the ABC period, run a manual calibration, upload new firmware, reboot
+and factory reset.
 
 The page is a single self-contained document, gzipped at build time and served
 straight out of flash — about 4 KB on the wire, no external requests.
@@ -186,6 +187,10 @@ straight out of flash — about 4 KB on the wire, no external requests.
 > fabric. That is a deliberate trade for a LAN-only sensor: HTTPS alongside Matter
 > does not fit in an ESP32-C3's RAM, and a password sent over plain HTTP would only
 > look like security. Keep the device on a network you trust, or on an IoT VLAN.
+>
+> **Firmware upload is the exception** — it is gated on the image signature rather
+> than on network access, because that endpoint is the one that is not recoverable.
+> See [Firmware updates](#firmware-updates).
 
 The same endpoints are usable directly, which is handy for scripting:
 
@@ -195,6 +200,8 @@ curl -s -X POST http://<ip>/api/abc -H 'Content-Type: application/json' -d '{"ho
 curl -s -X POST http://<ip>/api/calibrate
 curl -s -X POST http://<ip>/api/reboot
 curl -s -X POST http://<ip>/api/factory-reset
+curl -s -X POST http://<ip>/api/firmware \
+     -H 'Content-Type: application/octet-stream' --data-binary @build/matter-co2.bin
 ```
 
 `/api/calibrate` returns `202` immediately and the calibration runs in the
@@ -204,6 +211,52 @@ background; poll `/api/status` and watch `calibration.state` go from `running` t
 The device serves **two connections at a time** — enough for the page, deliberately
 not enough to be a general-purpose server. Extra connections are dropped
 least-recently-used rather than queued.
+
+## Firmware updates
+
+The partition table is dual-slot (`ota_0` / `ota_1`, 1.875 MB each). An upload is
+written to whichever slot is not running, verified, and booted into on the next
+restart. The `fctry` partition is untouched, so the device keeps its DAC and pairing
+code and rejoins its Matter fabric without re-commissioning.
+
+Upload the image from the page, or:
+
+```bash
+curl -s -X POST http://<ip>/api/firmware \
+     -H 'Content-Type: application/octet-stream' --data-binary @build/matter-co2.bin
+```
+
+### Signing
+
+Images must be signed. This is what stands in for authentication on that endpoint:
+recalibrating the sensor is annoying, but replacing its firmware is arbitrary code
+execution on your network, and the Wi-Fi credentials are in NVS.
+
+Generate the key once:
+
+```bash
+./tools/idf.sh espsecure.py generate_signing_key --version 2 --scheme rsa3072 secure/app_signing_key.pem
+```
+
+`secure/` is gitignored, like `mfg/`. **Back this key up.** The build signs
+`matter-co2.bin` automatically from then on.
+
+The trust anchor is the *running* firmware's own signature block: `esp_ota_end()`
+compares the uploaded image's public-key digest against it and refuses anything
+signed with a different key. Three things follow.
+
+- **The first signed build has to go on over USB.** Firmware built before signing was
+  enabled carries no signature block, so it has no digest to compare against and will
+  refuse every upload. Flash once over serial; after that, updates go over the
+  network.
+- **Losing the key ends network updates**, but not updates altogether — USB flashing
+  still works.
+- **The bootloader does not verify signatures**, so an unsigned dev build still boots
+  if you flash it over USB. This is not a choice: `SECURE_SIGNED_ON_BOOT_NO_SECURE_BOOT`
+  depends on the Secure Boot V1 ECDSA scheme, and the ESP32-C3 is V2/RSA-3072 only.
+  It is convenient here — the signing key can never brick a board, and the dev
+  workflow is unchanged. It also means signing protects the *network* path
+  specifically, which is the threat it is there for.
 
 ## Calibration
 
@@ -250,9 +303,10 @@ the top of `tools/mfg.sh` — the pipeline itself does not change.
 | `main/app_main.cpp` | Matter node, air quality endpoint, sensor polling and calibration task |
 | `main/s8_uart.c` | Senseair S8 driver (Modbus RTU over UART) |
 | `main/app_state.h` | The state the web UI reads and drives, owned by the sensor task |
-| `main/web_ui.cpp` | HTTP server, JSON API, embedded page |
+| `main/web_ui.cpp` | HTTP server, JSON API, firmware upload, embedded page |
 | `main/www/index.html` | The control panel; gzipped at build time and embedded |
 | `main/Kconfig.projbuild` | S8 pins, poll interval, status LED |
-| `partitions.csv` | 4 MB layout including the `fctry` partition at `0x3E0000` |
+| `partitions.csv` | 4 MB layout: dual OTA slots plus the `fctry` partition at `0x3E0000` |
+| `secure/` | App signing key (gitignored) — the trust anchor for firmware uploads |
 | `tools/_docker.sh` | Image pin (`espressif/esp-matter:release-v1.6`), container + device plumbing |
 | `tools/` | Build wrapper, flashing, monitoring, credential generation |

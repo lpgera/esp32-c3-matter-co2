@@ -7,3 +7,7 @@ dependencies.lock
 
 # Per-device Matter credentials. These contain DAC PRIVATE KEYS — never commit.
 mfg/
+
+# The app signing key. Every unit built from this tree trusts it to authorise
+# firmware uploads, so it is a PRIVATE KEY — never commit. See README "Signing".
+secure/

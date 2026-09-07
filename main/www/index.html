@@ -45,6 +45,8 @@ input { font:inherit; padding:.5rem; border-radius:7px; border:1px solid var(--l
 .msg.warn { color:var(--warn); border-color:var(--warn); }
 .msg.ok { color:var(--accent); border-color:var(--accent); }
 .stale { color:var(--warn); }
+progress { width:100%; height:.6rem; margin-top:.7rem; accent-color:var(--accent); }
+input[type=file] { width:auto; max-width:100%; padding:.4rem; }
 [hidden] { display:none !important; }
 hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
 </style>
@@ -55,7 +57,7 @@ hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
   <p class="sub" id="conn">Connecting&hellip;</p>
 
   <section>
-    <div class="ppm"><span id="ppm">-</span> <span class="unit">ppm</span></div>
+    <div class="ppm"><span id="ppm">—</span> <span class="unit">ppm</span></div>
     <div class="band" id="band"></div>
     <div class="msg err" id="meter" hidden></div>
   </section>
@@ -63,7 +65,7 @@ hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
   <section>
     <h2>Calibration</h2>
     <dl>
-      <dt>ABC period</dt><dd id="abc">-</dd>
+      <dt>ABC period</dt><dd id="abc">—</dd>
     </dl>
     <hr>
     <div class="row">
@@ -88,18 +90,32 @@ hr { border:0; border-top:1px solid var(--line); margin:1rem 0; }
   <section>
     <h2>Status</h2>
     <dl>
-      <dt>Uptime</dt><dd id="uptime">-</dd>
-      <dt>Core temperature</dt><dd id="temp">-</dd>
-      <dt>Free memory</dt><dd id="heap">-</dd>
-      <dt>Lowest ever free</dt><dd id="heapMin">-</dd>
-      <dt>Wi-Fi</dt><dd id="wifi">-</dd>
-      <dt>IPv4</dt><dd id="ipv4">-</dd>
-      <dt>IPv6</dt><dd id="ipv6">-</dd>
-      <dt>Matter</dt><dd id="matter">-</dd>
-      <dt>Sensor firmware</dt><dd id="fw">-</dd>
-      <dt>Sensor ID</dt><dd id="sid">-</dd>
-      <dt>App version</dt><dd id="appver">-</dd>
+      <dt>Uptime</dt><dd id="uptime">—</dd>
+      <dt>Core temperature</dt><dd id="temp">—</dd>
+      <dt>Free memory</dt><dd id="heap">—</dd>
+      <dt>Lowest ever free</dt><dd id="heapMin">—</dd>
+      <dt>Wi-Fi</dt><dd id="wifi">—</dd>
+      <dt>IPv4</dt><dd id="ipv4">—</dd>
+      <dt>IPv6</dt><dd id="ipv6">—</dd>
+      <dt>Matter</dt><dd id="matter">—</dd>
+      <dt>Sensor firmware</dt><dd id="fw">—</dd>
+      <dt>Sensor ID</dt><dd id="sid">—</dd>
+      <dt>App version</dt><dd id="appver">—</dd>
+      <dt>Running slot</dt><dd id="slot">—</dd>
     </dl>
+  </section>
+
+  <section>
+    <h2>Firmware</h2>
+    <div class="row">
+      <input type="file" id="fwFile" accept=".bin">
+      <button id="fwBtn" disabled>Upload</button>
+    </div>
+    <progress id="fwProgress" max="100" value="0" hidden></progress>
+    <p class="note">The image must be signed with this project's key - an
+      unsigned or differently signed build is refused. It is written to the spare
+      slot and the device reboots into it; the running slot is shown above.</p>
+    <div class="msg" id="fwMsg" hidden></div>
   </section>
 
   <section>
@@ -127,6 +143,7 @@ let pollTimer = null;
 
 let rebootWatch = null;
 let lastUptime = null;
+let rebootMsgEl = null;
 
 function show(el, text, kind) {
   el.textContent = text;
@@ -199,7 +216,9 @@ function render(s) {
     if (rebootWatch !== null && d.uptime_s < rebootWatch) {
       rebootWatch = null;
       $("rebootBtn").disabled = false;
-      show($("deviceMsg"), "");
+      $("fwBtn").disabled = !$("fwFile").files[0];
+      if (rebootMsgEl) show(rebootMsgEl, "");
+      rebootMsgEl = null;
     }
     lastUptime = d.uptime_s;
   }
@@ -209,6 +228,7 @@ function render(s) {
   $("heap").textContent = fmtKiB(d.heap_free);
   $("heapMin").textContent = fmtKiB(d.heap_min_free);
   $("appver").textContent = d.firmware_version || "—";
+  $("slot").textContent = d.running_partition || "—";
 
   const n = s.network || {};
   $("wifi").textContent = n.ssid
@@ -225,9 +245,7 @@ function render(s) {
 }
 
 const CAL_MESSAGES = {
-  ok: ["Calibration acknowledged by the sensor. Note it targets exactly 400 ppm " +
-       "while outdoor air is now above 420 ppm, so expect to read slightly low " +
-       "against an outdoor reference.", "ok"],
+  ok: ["Calibration acknowledged by the sensor.", "ok"],
   timeout: ["The sensor did not acknowledge in time. It may still have calibrated — " +
             "compare the reading above against what it was before, and check the " +
             "sensor status, rather than calibrating again straight away.", "warn"],
@@ -314,10 +332,65 @@ $("rebootBtn").addEventListener("click", async () => {
   /* No reading yet means there is no uptime to compare against, so accept the
    * first one that arrives. */
   rebootWatch = lastUptime === null ? Infinity : lastUptime;
+  rebootMsgEl = $("deviceMsg");
   show($("deviceMsg"), "Rebooting. This message will clear once the device is back.", "ok");
   /* If it never comes back, do not leave the button dead: rebootWatch stays set,
    * so the message still clears if it turns up late. */
   setTimeout(() => { $("rebootBtn").disabled = false; }, 15000);
+});
+
+const fmtSize = (b) => b < 1048576 ? (b / 1024).toFixed(0) + " KB"
+                                   : (b / 1048576).toFixed(2) + " MB";
+
+$("fwFile").addEventListener("change", () => {
+  const f = $("fwFile").files[0];
+  $("fwBtn").disabled = !f;
+  show($("fwMsg"), f ? f.name + " — " + fmtSize(f.size) : "");
+});
+
+$("fwBtn").addEventListener("click", () => {
+  const file = $("fwFile").files[0];
+  if (!file || busy) return;
+
+  busy = true;
+  $("fwBtn").disabled = true;
+  $("fwFile").disabled = true;
+  $("fwProgress").hidden = false;
+  $("fwProgress").value = 0;
+  show($("fwMsg"), "Uploading " + fmtSize(file.size) + "…");
+
+  const done = () => { busy = false; $("fwFile").disabled = false; $("fwProgress").hidden = true; };
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/firmware");
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) $("fwProgress").value = (e.loaded / e.total) * 100;
+  };
+
+  xhr.onload = () => {
+    done();
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+    if (xhr.status >= 200 && xhr.status < 300) {
+      rebootWatch = lastUptime === null ? Infinity : lastUptime;
+      rebootMsgEl = $("fwMsg");
+      show($("fwMsg"), "Firmware accepted into " + (data.partition || "the spare slot") +
+                       ". Rebooting — this message will clear once the device is back.", "ok");
+    } else {
+      $("fwBtn").disabled = false;
+      show($("fwMsg"), data.error || ("The device rejected the image (" + xhr.status + ")."), "err");
+    }
+  };
+
+  xhr.onerror = () => {
+    done();
+    $("fwBtn").disabled = false;
+    show($("fwMsg"), "The upload failed or was refused before it finished. The device " +
+                     "has not changed which firmware it boots; the serial log has the reason.", "err");
+  };
+
+  xhr.send(file);
 });
 
 $("resetConfirm").addEventListener("input", (e) => {

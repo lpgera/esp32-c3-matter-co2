@@ -53,6 +53,23 @@ CONFIG_ENABLE_CHIP_SHELL=n
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=512
 CONFIG_HTTPD_MAX_URI_LEN=128
 
-# OTA requestor is off for now; the partition table above is already OTA-capable
-# so it can be turned on later without a layout change.
+# Matter's own OTA requestor (pulling images from a Matter OTA provider) stays off.
+# Updates go through the web UI's POST /api/firmware instead, straight into the
+# inactive slot of the dual-slot partition table above.
 CONFIG_ENABLE_OTA_REQUESTOR=n
+
+# Signed images. This is the gate on the firmware-upload endpoint: with no hardware
+# secure boot, esp_ota_end() takes its trusted key digest from the *running* app's
+# own signature block and refuses anything signed by a different key, so an upload
+# needs the private key rather than merely network access.
+#
+# The scheme is fixed by the chip -- the ESP32-C3 is Secure Boot V2, RSA-3072 only.
+# Note there is deliberately no SECURE_SIGNED_ON_BOOT_NO_SECURE_BOOT here: it depends
+# on the V1 ECDSA scheme and so is unavailable on this target. That is convenient
+# rather than limiting -- the bootloader keeps accepting unsigned images, so flashing
+# a dev build over USB still works and losing the key can never brick a board.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y
+CONFIG_SECURE_BOOT_SIGNING_KEY="secure/app_signing_key.pem"
