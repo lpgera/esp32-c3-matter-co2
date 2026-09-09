@@ -339,6 +339,11 @@ static void read_abc_period()
     });
 }
 
+/* False until the sensor has answered once. */
+static bool s_published_reading = false;
+/* How often to retry while waiting for that first answer. */
+static constexpr uint32_t kFirstReadingRetryMs = 3000;
+
 static void poll_sensor()
 {
     uint16_t meter_status = 0;
@@ -349,10 +354,16 @@ static void poll_sensor()
     const bool valid = err == ESP_OK;
     if (valid) {
         ESP_LOGI(TAG, "CO2: %u ppm", ppm);
-    } else {
+        s_published_reading = true;
+    } else if (s_published_reading) {
         ESP_LOGW(TAG, "CO2 read failed (%s); reporting null", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "Waiting for the first reading (%s)", esp_err_to_name(err));
     }
-    publish_co2(s_air_quality_endpoint_id, valid, ppm);
+
+    if (s_published_reading) {
+        publish_co2(s_air_quality_endpoint_id, valid, ppm);
+    }
 
     WITH_STATE_LOCK({
         s_snapshot.have_reading = true;
@@ -451,10 +462,12 @@ static void sensor_task(void *)
         poll_sensor();
 
         /*
-         * A notification cuts the wait short, so a calibration requested over the
-         * web starts within a second or so instead of on the next poll.
+         * Retry quickly until the sensor first answers.
          */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CONFIG_S8_POLL_INTERVAL_SECONDS * 1000));
+        const uint32_t wait_ms = s_published_reading
+                                     ? CONFIG_S8_POLL_INTERVAL_SECONDS * 1000
+                                     : kFirstReadingRetryMs;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
     }
 }
 
